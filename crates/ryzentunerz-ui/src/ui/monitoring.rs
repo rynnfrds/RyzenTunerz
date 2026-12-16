@@ -32,9 +32,14 @@ const METRICS: [(&str, &str, &str, Reading); 4] = [
     ),
     (
         "Power draw",
-        "Socket / STAPM Power (W): Live package power draw reported by the hardware PM table.",
+        "Socket / PPT Fast / STAPM Power (W): Live package power draw reported by the hardware PM table.",
         "W",
-        |t| t.socket_power_w.or(t.stapm_value_w),
+        |t| {
+            t.socket_power_w
+                .or(t.fast_value_w)
+                .or(t.slow_value_w)
+                .or(t.stapm_value_w)
+        },
     ),
     (
         "Graphics speed",

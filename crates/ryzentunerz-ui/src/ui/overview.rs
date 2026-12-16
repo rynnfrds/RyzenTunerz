@@ -116,8 +116,8 @@ pub fn show(ui: &mut Ui, s: &CoreStatusSnapshot) {
             ),
             (
                 "Total power",
-                "Socket / Package Power (PPT): Total electrical power drawn by CPU and integrated graphics (W).",
-                t.and_then(|v| v.socket_power_w),
+                "Package Power (Socket / PPT Fast): Live electrical power drawn by CPU and integrated graphics (W). Uses Socket Power when exposed, falling back to PPT Fast/Slow.",
+                t.and_then(|v| v.socket_power_w.or(v.fast_value_w).or(v.slow_value_w)),
                 "W",
             ),
             (
@@ -128,13 +128,13 @@ pub fn show(ui: &mut Ui, s: &CoreStatusSnapshot) {
             ),
             (
                 "Avg CPU speed",
-                "Core Average Clock: Mean operating clock speed across all physical CPU cores (MHz).",
+                "Core Average Clock: Mean operating clock speed across CPU cores (MHz), from the PM table or Windows Processor Performance counters.",
                 t.and_then(|v| v.core_avg_clk_mhz),
                 "MHz",
             ),
             (
                 "Peak CPU speed",
-                "Core Peak Clock: Highest clock frequency currently reached on any single CPU core (MHz).",
+                "Core Peak Clock: Highest clock frequency currently reached across CPU cores (MHz), from the PM table or Windows Processor Performance counters.",
                 t.and_then(|v| v.core_max_clk_mhz),
                 "MHz",
             ),

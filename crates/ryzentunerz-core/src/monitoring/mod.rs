@@ -11,6 +11,45 @@ pub struct TelemetryCollector {
     previous: Option<CpuTimes>,
     #[cfg(windows)]
     gpu: std::sync::OnceLock<Option<windows::GpuCounter>>,
+    #[cfg(windows)]
+    cpu_clock: std::sync::OnceLock<Option<windows::CpuClockCounter>>,
+}
+
+pub(crate) fn compute_clock_stats<'a>(
+    samples: impl IntoIterator<Item = (&'a str, f64)>,
+    base_mhz: f32,
+) -> Option<(f32, f32)> {
+    if !base_mhz.is_finite() || base_mhz <= 0.0 {
+        return None;
+    }
+    let mut sum = 0.0_f64;
+    let mut peak = 0.0_f64;
+    let mut count = 0_usize;
+    let mut total_fallback = None;
+    for (name, pct) in samples {
+        if !pct.is_finite() || !(0.5..=500.0).contains(&pct) {
+            continue;
+        }
+        if name.to_ascii_lowercase().contains("_total") {
+            total_fallback = Some(pct);
+            continue;
+        }
+        sum += pct;
+        peak = peak.max(pct);
+        count += 1;
+    }
+    if count > 0 {
+        let avg_pct = sum / count as f64;
+        Some((
+            (f64::from(base_mhz) * avg_pct / 100.0) as f32,
+            (f64::from(base_mhz) * peak / 100.0) as f32,
+        ))
+    } else {
+        total_fallback.map(|pct| {
+            let mhz = (f64::from(base_mhz) * pct / 100.0) as f32;
+            (mhz, mhz)
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -58,6 +97,11 @@ impl TelemetryCollector {
         };
         #[cfg(windows)]
         if !mock {
+            let need_clocks =
+                snapshot.core_avg_clk_mhz.is_none() || snapshot.core_max_clk_mhz.is_none();
+            if need_clocks {
+                self.cpu_clock.get_or_init(windows::CpuClockCounter::new);
+            }
             if self.previous.is_none()
                 && let Some(seed) = windows::cpu_times()
             {
@@ -74,6 +118,20 @@ impl TelemetryCollector {
             if let Some((online, percent)) = windows::power() {
                 snapshot.ac_online = online;
                 snapshot.battery_percent = percent;
+            }
+            if need_clocks
+                && let Some((avg_mhz, peak_mhz)) = self
+                    .cpu_clock
+                    .get_mut()
+                    .and_then(Option::as_mut)
+                    .and_then(windows::CpuClockCounter::sample)
+                    .or_else(|| {
+                        windows::processor_power_mhz()
+                            .and_then(|(_, avg, peak)| (avg > 0.0).then_some((avg, peak)))
+                    })
+            {
+                snapshot.core_avg_clk_mhz.get_or_insert(avg_mhz);
+                snapshot.core_max_clk_mhz.get_or_insert(peak_mhz);
             }
             if snapshot.dgpu_util_percent.is_none() {
                 self.gpu.get_or_init(windows::GpuCounter::new);
@@ -130,7 +188,34 @@ mod tests {
         assert!(second.timestamp_unix_ms > 0 && second.ac_online);
         assert_eq!(second.battery_percent, Some(90));
         #[cfg(windows)]
-        assert!(c.gpu.get().is_none() && c.previous.is_none());
+        assert!(c.gpu.get().is_none() && c.previous.is_none() && c.cpu_clock.get().is_none());
         assert!(b.applied_commands().is_empty());
+    }
+
+    #[test]
+    fn computes_cpu_clock_avg_and_peak_from_pdh_percentages() {
+        let samples = [
+            ("0,0", 80.0),
+            ("0,1", 120.0),
+            ("0,_Total", 100.0),
+            ("_Total", 100.0),
+            ("0,2", -5.0),
+        ];
+        let (avg, peak) = compute_clock_stats(samples, 3300.0).unwrap();
+        assert!((avg - 3300.0).abs() < 0.5);
+        assert!((peak - 3960.0).abs() < 0.5);
+
+        let only_total = [("_Total", 60.0), ("0,0", 0.0)];
+        let (avg_t, peak_t) = compute_clock_stats(only_total, 3000.0).unwrap();
+        assert!((avg_t - 1800.0).abs() < 0.5);
+        assert!((peak_t - 1800.0).abs() < 0.5);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reads_host_processor_power_base_clock() {
+        let (base, avg, peak) = windows::processor_power_mhz().unwrap();
+        assert!(base > 500.0 && base < 10_000.0);
+        assert!(avg >= 0.0 && peak >= avg);
     }
 }
