@@ -32,11 +32,12 @@
 ---
 
 ## 4. `RejectedByFirmware` or `ClampedByFirmware` on Tuning Parameters
-**Cause:** Laptop OEM BIOS/EC firmware may restrict certain SMU mailbox commands (commonly **Curve Optimizer** `set_coall`, **iGPU Clock** `set_gfx_clk`, or high PPT limits above platform thermal caps).
+**Cause:** Laptop OEM BIOS/EC firmware may restrict certain SMU mailbox commands (commonly **Curve Optimizer** `set_coall`, **iGPU Clock** `set_gfx_clk`, **VRM current limits**, **skin temperature limits**, or high PPT limits above platform thermal caps).
 
 **What happens:** RyzenTunerz does not hide these errors:
 - The **Requested vs Actual** table marks the entry `Rejected by Firmware` or `Clamped by Firmware` alongside the readback value from the hardware PM table.
 - Adaptive Performance automatically logs firmware rejections and honors cooldowns instead of spamming failed SMU writes.
+- **iGPU/FCLK clock range** entries (`min_gfxclk_mhz`, `max_gfxclk_mhz`, `min_fclk_mhz`, `max_fclk_mhz`) intentionally show `NotVerified` when applied successfully because RyzenAdj exposes no PM table getter for them. They are hidden on families where RyzenAdj does not dispatch those setters (for example Rembrandt and newer).
 
 ---
 
@@ -81,3 +82,12 @@ Or query an isolated `--mock` instance:
 **How RyzenTunerz prevents both:**
 - The native DLL loader strips local `\\?\` prefixes, loads `libryzenadj.dll` with `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS` plus a scoped `SetDllDirectoryW` guard during `init_table()`, and skips `cleanup_ryzenadj()` if `init_table()` failed.
 - The CLI fallback passes `-i` alongside every tuning setter flag and sets `.current_dir` to the `ryzenadj.exe` folder so sibling DLLs resolve and PM table pointers are initialized before cleanup.
+
+---
+
+## 10. Per-App Game Boost Limitations
+
+- **High-precision timer:** On Windows 11, timer resolution requests generally apply per-process, so `timeBeginPeriod(1)` from the daemon may not globally change the game process timer resolution. The toggle still succeeds/fails honestly and is reversed with `timeEndPeriod(1)` when the boost is released.
+- **Core parking toggle:** Applied through the active Windows power plan's `CPMINCORES` AC and DC indices and restored to the previously read values on release. If another tool changes the active plan while a boost is active, the boost still restores values on the plan it captured.
+- **Restoration scope:** Boost priority, timer, and core parking are restored when focus leaves the matched app, the rule is disabled or deleted, OEM settings are restored, or the daemon exits normally. If the daemon is forcibly terminated, Windows closes handles but cannot restore target priority or power-plan values; reset the game's priority in Task Manager or re-select the power plan if needed.
+- **Foreground only:** A rule's boost is only applied when its matched application is the foreground window. Switching to RyzenTunerz's own window releases the boost as the game loses focus.

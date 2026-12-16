@@ -23,6 +23,20 @@ CPUID family/model mapping and SMU parameter capabilities are derived directly f
 
 > **Firmware Note:** Even when a Ryzen family exposes an SMU command opcode in RyzenAdj, individual laptop OEM BIOS/EC firmware may clamp values (reported as `ClampedByFirmware`) or reject commands (reported as `RejectedByFirmware`). RyzenTunerz surfaces every firmware clamp or rejection transparently in the **Requested vs Actual** table and event log.
 
+## Tuning Pack Capabilities by Family
+
+Derived from `libryzenadj` `v0.19.0` dispatch (`lib/api.c`) and verified against the bundled header (`ryzenadj.h`):
+
+| Capability | Families enabled | Notes |
+|---|---|---|
+| VRM current limits (`vrm_current`, `vrmmax`, `vrmsoc`, `vrmsocmax`) | All supported Ryzen Mobile families | PM readback available; mA tolerance 1000 mA. |
+| Skin temperature limits (`apu_skin_temp`, `dgpu_skin_temp`) | Renoir, Lucienne, Cezanne, VanGogh, Rembrandt, Mendocino, Phoenix, HawkPoint, StrixPoint | On StrixPoint only the dGPU skin temperature limit is exposed (APU STT is not dispatched). Firmware may reject values. |
+| Min/max iGPU clock (`min_gfxclk`, `max_gfxclk`) | Raven, Picasso, Dali, Lucienne | Requires consent. No PM readback, so results show `NotVerified`. Not supported on Rembrandt and newer (Zen 2+ dispatching differs from older families). |
+| Min/max FCLK (`min_fclk`, `max_fclk`) | Raven, Picasso, Dali | Requires consent. No PM readback, so results show `NotVerified`. |
+| CPU power hint (`PowerSaving`, `MaxPerformance`) | Families with `power_saving_hint` / `max_performance_hint` capability flags | Exposed in tuning profiles; verified through mock/PM-backed state. |
+| CPU max frequency (`PROCFREQMAX`) and min unparked cores (`CPMINCORES`) | Any Windows plan via `PowerWriteAC/DCValueIndex` | `0 MHz` means unlimited; `100%` unparked disables core parking. Values are read on the active plan and included in OEM snapshot restore. |
+| Per-app Game Boost | Any matching foreground app rule on Windows | Uses `SetPriorityClass`/`GetPriorityClass`, temporary `CPMINCORES=100` on AC and DC with captured restore, and `timeBeginPeriod(1)` in the daemon. No DLL injection. On Windows 11, timer resolution is generally per-process, so the 1 ms request mainly affects the daemon. Restoration occurs on focus loss, rule removal, OEM restore, and normal shutdown; forced termination of the daemon can skip restoration, so re-check priority and Windows power plan defaults if the daemon is killed. |
+
 ---
 
 ## Backend Drivers, Windows 11 HVCI/VBS, and Safety
