@@ -40,10 +40,10 @@
 
 ---
 
-## 5. Windows Power Mode Dropdown Disabled / "Power Mode requires the Balanced Windows Power Plan"
-**Cause:** Microsoft's Power Mode overlay API (`PowerSetActiveOverlayScheme`) is only active on Windows when the current **Windows Power Plan** is `Balanced` (`381b4222-f694-41f0-9685-ff5bb260df2e`). Custom OEM plans (e.g. `Laptop`, `High Performance`, `Ultimate Performance`) ignore overlay sliders.
+## 5. Windows Power Mode Dropdown Disabled / "Power Mode requires a Balanced-based power plan"
+**Cause:** Microsoft's Power Mode overlay API (`PowerSetActiveOverlayScheme`) works on the built-in `Balanced` plan (`381b4222-f694-41f0-9685-ff5bb260df2e`) and any custom/OEM plan whose **Power Scheme Personality** (`245d8541-3943-4422-b025-13a784f679b7`) is `Balanced` (`2`) for the current AC/DC power source (such as `Laptop`). Plans using `High Performance` (`1`) or `Power Saver` (`0`) personality disable overlays on Windows.
 
-**Resolution:** Switch your Windows Power Plan to **Balanced** in **Power Tuning -> Windows power management**, or tune **AC/DC Boost Mode** and **Min/Max Processor State** directly on your preferred power plan.
+**Resolution:** Switch your Windows Power Plan to **Balanced** (or a Balanced-personality OEM plan) in **Power Tuning -> Windows power management**, or tune **Boost mode** and **Min/Max speed** directly on your preferred power plan.
 
 ---
 

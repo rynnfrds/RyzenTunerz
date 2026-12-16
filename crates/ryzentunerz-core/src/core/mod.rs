@@ -532,7 +532,7 @@ impl CoreApp {
             Ok(()) => {}
             Err(PowerError::OverlayUnsupported) => {
                 warnings.push(
-                    "Windows Power Mode overlay skipped because the active Power Plan is not Balanced."
+                    "Windows Power Mode skipped because the active Power Plan does not use Balanced personality."
                         .into(),
                 );
                 let mut fallback = win_cfg.clone();

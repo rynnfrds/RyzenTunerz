@@ -108,15 +108,15 @@ fn windows_fields(ui: &mut Ui, w: &mut WindowsPowerConfig, c: &Capabilities) {
         });
         state(
             ui,
-            "Min",
-            "Minimum Processor State (%): floor for OS CPU performance P-states (0 to 100%).",
+            "Min speed",
+            "Minimum Processor State (%): Lowest OS CPU P-state frequency floor (0 to 100%).",
             &mut w.min_processor_state,
             5,
         );
         state(
             ui,
-            "Max",
-            "Maximum Processor State (%): ceiling for OS CPU performance P-states. Values below 100% can suppress boost.",
+            "Max speed",
+            "Maximum Processor State (%): Ceiling for OS CPU performance P-states. Values below 100% can suppress boost.",
             &mut w.max_processor_state,
             100,
         );
@@ -251,8 +251,8 @@ impl Workspace {
                     .show(ui, |ui| {
                         parameter(
                             ui,
-                            "STAPM limit (mW)",
-                            "Sustained Package Power Limit (Skin Temperature Aware Power Management). Controls long-term average APU power budget and must stay <= Slow PPT.",
+                            "Sustained power (mW)",
+                            "STAPM Limit (Skin Temperature Aware Power Management): Long-term average APU wattage budget (1000 mW = 1 W). Must not exceed Medium burst power.",
                             &mut t.stapm_limit_mw,
                             MIN_POWER_LIMIT_MW..=max,
                             15000,
@@ -260,8 +260,8 @@ impl Workspace {
                         );
                         parameter(
                             ui,
-                            "Fast PPT (mW)",
-                            "Short-duration Package Power Tracking burst limit for transient spikes (a few seconds). Must satisfy Fast PPT >= Slow PPT.",
+                            "Short burst power (mW)",
+                            "Fast PPT Limit (Package Power Tracking Fast): Short transient wattage peak for a few seconds. Must satisfy Short burst >= Medium burst.",
                             &mut t.fast_limit_mw,
                             MIN_POWER_LIMIT_MW..=ppt,
                             25000,
@@ -269,8 +269,8 @@ impl Workspace {
                         );
                         parameter(
                             ui,
-                            "Slow PPT (mW)",
-                            "Medium-duration Package Power Tracking limit between Fast bursts and sustained STAPM. Must satisfy STAPM <= Slow PPT <= Fast PPT.",
+                            "Medium burst power (mW)",
+                            "Slow PPT Limit (Package Power Tracking Slow): Medium-duration wattage bridged between bursts and sustained power (Sustained <= Medium <= Short).",
                             &mut t.slow_limit_mw,
                             MIN_POWER_LIMIT_MW..=ppt,
                             20000,
@@ -278,8 +278,8 @@ impl Workspace {
                         );
                         parameter(
                             ui,
-                            "Tctl temperature (°C)",
-                            "Target CPU die control temperature ceiling. The SMU throttles power and frequency as temperature approaches this limit.",
+                            "Max CPU temp (°C)",
+                            "Tctl Temperature Limit: CPU die thermal ceiling where the processor scales power and clocks down.",
                             &mut t.tctl_temp_c,
                             MIN_TCTL_TEMP_C..=MAX_TCTL_TEMP_C,
                             80,
@@ -287,8 +287,8 @@ impl Workspace {
                         );
                         parameter(
                             ui,
-                            "STAPM time (s)",
-                            "Time constant in seconds governing how fast STAPM thermal budget accumulates under sustained load.",
+                            "Sustained window (s)",
+                            "STAPM Time Constant: Time window in seconds governing how quickly sustained thermal budget accumulates.",
                             &mut t.stapm_time_s,
                             MIN_TIME_CONSTANT_S..=MAX_TIME_CONSTANT_S,
                             100,
@@ -296,8 +296,8 @@ impl Workspace {
                         );
                         parameter(
                             ui,
-                            "Slow time (s)",
-                            "Time constant in seconds controlling how long Slow PPT is sustained before tapering down to STAPM.",
+                            "Burst duration (s)",
+                            "Slow PPT Time Constant: Duration in seconds controlling how long Medium burst holds before tapering to Sustained power.",
                             &mut t.slow_time_s,
                             MIN_TIME_CONSTANT_S..=MAX_TIME_CONSTANT_S,
                             10,
@@ -305,8 +305,8 @@ impl Workspace {
                         );
                         parameter(
                             ui,
-                            "iGPU clock (MHz)",
-                            "Forced integrated Radeon GPU graphics clock target (MHz). Requires hardware risk consent and may be unsupported on some firmwares.",
+                            "Graphics clock (MHz)",
+                            "iGPU Clock (set_gfx_clk): Fixed target frequency for integrated Radeon graphics. Requires hardware consent and may be unsupported on some firmwares.",
                             &mut t.igpu_clock_mhz,
                             MIN_IGPU_CLOCK_MHZ..=MAX_IGPU_CLOCK_MHZ,
                             1000,
@@ -314,8 +314,8 @@ impl Workspace {
                         );
                         parameter(
                             ui,
-                            "Curve Optimizer all-core (steps)",
-                            "All-core negative voltage offset (-30 to 0 steps; mV per step varies by chip). Lowers power/heat at a clock, but excessive negative values can crash.",
+                            "CPU undervolt (steps)",
+                            "Curve Optimizer All-Core (set_coall): Negative all-core voltage offset (-30 to 0 steps; mV per step varies by chip). Locked by BIOS on many laptops.",
                             &mut t.co_all_core,
                             MIN_CO_ALL_CORE..=MAX_CO_ALL_CORE,
                             0,
@@ -328,10 +328,10 @@ impl Workspace {
                     if active
                         && c.igpu_clock
                         && !consent.igpu_clock_accepted
-                        && ui.button("Enable iGPU clock...").clicked()
+                        && ui.button("Enable Graphics clock...").clicked()
                     {
                         self.confirmation = Some((
-                            "Allow iGPU clock changes?",
+                            "Allow Graphics clock (iGPU) changes?",
                             concat!(
                                 "Changing graphics frequency may cause overheating, ",
                                 "display corruption or system crashes. Confirm only ",
@@ -346,10 +346,10 @@ impl Workspace {
                     if active
                         && c.curve_optimizer_all_core
                         && !consent.curve_optimizer_accepted
-                        && ui.button("Enable Curve Optimizer...").clicked()
+                        && ui.button("Enable CPU undervolt...").clicked()
                     {
                         self.confirmation = Some((
-                            "Allow Curve Optimizer?",
+                            "Allow CPU undervolt (Curve Optimizer)?",
                             concat!(
                                 "Voltage offsets can cause instability, crashes and ",
                                 "data loss. The voltage change in mV per step ",
@@ -430,7 +430,7 @@ impl Workspace {
                                         });
                                     info_tip(
                                         ui,
-                                        "Optional Windows Power Mode overlay applied with this profile (only effective when Balanced plan is active).",
+                                        "Optional Windows Power Mode overlay applied with this profile (works on Balanced and Balanced-based plans such as Laptop).",
                                     );
                                 });
                             });
@@ -441,7 +441,7 @@ impl Workspace {
                 if !valid_power_hierarchy(&profile.tuning) {
                     ui.colored_label(
                         colors(ui).warning,
-                        "Power limits must satisfy STAPM <= Slow PPT <= Fast PPT.",
+                        "Power limits must satisfy Sustained <= Medium burst <= Short burst (STAPM <= Slow PPT <= Fast PPT).",
                     );
                 }
                 if editing || original != profile {
@@ -529,7 +529,7 @@ impl Workspace {
                     label_with_tip(
                         ui,
                         "Windows Power Mode",
-                        "Windows power slider overlay (Best Power Efficiency, Balanced, Best Performance). Windows only enables overlays when the Balanced plan is active.",
+                        "Windows power slider overlay (Best Power Efficiency, Balanced, Best Performance). Works on Balanced and Balanced-based power plans (such as Laptop).",
                     );
                     ui.add_enabled_ui(
                         c.windows_power_mode && p.overlay_supported_on_active_plan,
@@ -553,14 +553,10 @@ impl Workspace {
                     );
                     ui.end_row();
                 });
-            if !p.overlay_supported_on_active_plan
-                || !p
-                    .active_plan_guid
-                    .eq_ignore_ascii_case(&PowerState::default().active_plan_guid)
-            {
+            if !p.overlay_supported_on_active_plan {
                 ui.colored_label(
                     colors(ui).warning,
-                    "Power Mode may require the Balanced Windows Power Plan.",
+                    "Power Mode is unavailable on High Performance or Power Saver plans. Switch to Balanced or a Balanced-based plan (such as Laptop).",
                 );
             }
             for (i, (label, boost_mode, min_processor_state, max_processor_state)) in [
@@ -581,7 +577,7 @@ impl Workspace {
             .enumerate()
             {
                 ui.separator();
-                ui.strong(format!("{label}    •    Processor boost mode & state"));
+                ui.strong(format!("{label}    •    CPU boost & speed limits"));
                 let current = WindowsPowerConfig {
                     boost_mode,
                     min_processor_state,

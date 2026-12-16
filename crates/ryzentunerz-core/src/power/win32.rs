@@ -15,6 +15,10 @@ use windows_sys::{
     core::{GUID, w},
 };
 
+const NO_SUBGROUP: GUID = GUID::from_u128(0xfea3413e_7e05_4911_9a71_700331f1c294);
+const PERSONALITY: GUID = GUID::from_u128(0x245d8541_3943_4422_b025_13a784f679b7);
+const PERSONALITY_BALANCED: u32 = 2;
+
 const PROCESSOR: GUID = GUID::from_u128(0x54533251_82be_4824_96c1_47b60b740d00);
 const BOOST: GUID = GUID::from_u128(0xbe337238_0d82_4146_a960_4f3749d470c7);
 const MIN: GUID = GUID::from_u128(0x893dee8e_2bef_41e0_89c6_b55d0929964c);
@@ -131,15 +135,42 @@ fn plans(active: &str) -> Result<Vec<WindowsPowerPlanInfo>, PowerError> {
     Ok(plans)
 }
 
-fn read_index(plan: &GUID, ac: bool, setting: &GUID) -> Option<u32> {
+fn read_setting(plan: &GUID, ac: bool, subgroup: &GUID, setting: &GUID) -> Option<u32> {
     let read = if ac {
         PowerReadACValueIndex
     } else {
         PowerReadDCValueIndex
     };
     let mut value = 0;
-    let status = unsafe { read(null_mut(), plan, &PROCESSOR, setting, &mut value) };
+    let status = unsafe { read(null_mut(), plan, subgroup, setting, &mut value) };
     (status == 0).then_some(value)
+}
+
+fn read_index(plan: &GUID, ac: bool, setting: &GUID) -> Option<u32> {
+    read_setting(plan, ac, &PROCESSOR, setting)
+}
+
+fn is_balanced_personality(personality: Option<u32>, plan_guid: &str) -> bool {
+    match personality {
+        Some(value) => value == PERSONALITY_BALANCED,
+        None => plan_guid.eq_ignore_ascii_case(BALANCED_PLAN),
+    }
+}
+
+fn plan_has_balanced_personality(plan: &GUID, ac: bool) -> bool {
+    let value = read_setting(plan, ac, &NO_SUBGROUP, &PERSONALITY);
+    is_balanced_personality(value, &guid_text(plan))
+}
+
+fn system_power_status() -> Result<SYSTEM_POWER_STATUS, PowerError> {
+    let mut status = SYSTEM_POWER_STATUS::default();
+    if unsafe { GetSystemPowerStatus(&mut status) } == 0 {
+        return Err(PowerError::Windows(
+            "GetSystemPowerStatus",
+            io::Error::last_os_error(),
+        ));
+    }
+    Ok(status)
 }
 
 fn percentage(plan: &GUID, ac: bool, setting: &GUID) -> Option<u8> {
@@ -226,21 +257,17 @@ impl PowerProvider for Win32PowerProvider {
             .find(|p| p.is_active)
             .map(|p| p.name.clone())
             .unwrap_or_else(|| friendly_name(&plan));
-        let mut status = SYSTEM_POWER_STATUS::default();
-        if unsafe { GetSystemPowerStatus(&mut status) } == 0 {
-            return Err(PowerError::Windows(
-                "GetSystemPowerStatus",
-                io::Error::last_os_error(),
-            ));
-        }
+        let status = system_power_status()?;
+        let ac_online = status.ACLineStatus == 1;
         let mode = Overlay::load().and_then(|overlay| overlay.current());
         Ok(PowerState {
-            overlay_supported_on_active_plan: guid == BALANCED_PLAN && mode.is_some(),
+            overlay_supported_on_active_plan: plan_has_balanced_personality(&plan, ac_online)
+                && mode.is_some(),
             active_power_mode: mode.unwrap_or_default(),
             active_plan_guid: guid,
             active_plan_name: name,
             available_plans: available,
-            ac_online: status.ACLineStatus == 1,
+            ac_online,
             battery_percent: (status.BatteryLifePercent <= 100)
                 .then_some(status.BatteryLifePercent),
             energy_saver_active: status.SystemStatusFlag == 1,
@@ -254,8 +281,16 @@ impl PowerProvider for Win32PowerProvider {
         })
     }
 
+    fn plan_supports_overlay(&self, guid: &str, ac_online: bool) -> bool {
+        parse_guid(guid).is_ok_and(|plan| plan_has_balanced_personality(&plan, ac_online))
+    }
+
     fn set_power_mode(&mut self, mode: WindowsPowerMode) -> Result<(), PowerError> {
-        if guid_text(&active_plan()?) != BALANCED_PLAN {
+        let plan = active_plan()?;
+        let ac_online = system_power_status()
+            .map(|s| s.ACLineStatus == 1)
+            .unwrap_or(true);
+        if !plan_has_balanced_personality(&plan, ac_online) {
             return Err(PowerError::OverlayUnsupported);
         }
         Overlay::load()
@@ -328,5 +363,28 @@ mod tests {
             guid_text(&overlay_guid(WindowsPowerMode::Balanced)),
             "00000000-0000-0000-0000-000000000000"
         );
+        assert_eq!(
+            guid_text(&NO_SUBGROUP),
+            "fea3413e-7e05-4911-9a71-700331f1c294"
+        );
+        assert_eq!(
+            guid_text(&PERSONALITY),
+            "245d8541-3943-4422-b025-13a784f679b7"
+        );
+    }
+
+    #[test]
+    fn balanced_personality_determines_overlay_support() {
+        assert!(is_balanced_personality(
+            Some(2),
+            "1ca707e5-02a5-45b8-9fa6-911f20ed938e"
+        ));
+        assert!(!is_balanced_personality(
+            Some(1),
+            "ce9fa8b3-8e9e-42db-b4e1-e6297f6cdd7e"
+        ));
+        assert!(!is_balanced_personality(Some(0), BALANCED_PLAN));
+        assert!(is_balanced_personality(None, BALANCED_PLAN));
+        assert!(!is_balanced_personality(None, HIGH_PERFORMANCE_PLAN));
     }
 }

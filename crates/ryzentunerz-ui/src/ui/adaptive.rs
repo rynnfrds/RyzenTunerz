@@ -25,13 +25,13 @@ fn input<T: egui::emath::Numeric>(
 
 fn validate(config: &AdaptiveConfig) -> Option<&'static str> {
     if config.temp_recover_c >= config.temp_high_c {
-        Some("Recovery temperature must be below the high threshold.")
+        Some("Cool threshold must stay below Hot threshold.")
     } else if config.cpu_low_percent >= config.cpu_high_percent {
-        Some("Low load must be below high load.")
+        Some("Idle CPU load must stay below Busy CPU load.")
     } else if config.min_stapm_mw < MIN_POWER_LIMIT_MW {
-        Some("Minimum STAPM must be at least 8000 mW.")
+        Some("Minimum power (STAPM) must be at least 8000 mW.")
     } else if config.min_stapm_mw > config.max_stapm_mw {
-        Some("Minimum STAPM must not exceed maximum STAPM.")
+        Some("Minimum power must not exceed Maximum power (STAPM).")
     } else {
         None
     }
@@ -56,12 +56,12 @@ impl Workspace {
             checkbox_with_tip(
                 ui,
                 &mut a.enabled,
-                "Enable adaptive performance",
-                "Optional control loop that dynamically adjusts STAPM power limit based on CPU temperature, CPU load, power source, and discrete GPU load.",
+                "Enable auto tuning",
+                "Adaptive Performance: Optional loop that automatically adjusts Sustained power (STAPM) from CPU temperature, CPU load, AC/battery status, and dGPU load.",
                 can_toggle,
             );
             if !available {
-                ui.weak("STAPM control unavailable");
+                ui.weak("Power control unavailable");
             } else if s.adaptive_state.active {
                 status(ui, "Active", colors(ui).ok);
             } else {
@@ -73,60 +73,60 @@ impl Workspace {
                 egui::Grid::new("hysteresis").show(ui, |ui| {
                     input(
                         ui,
-                        "High temperature",
-                        "CPU Tctl threshold (°C). Reaching or exceeding this temperature causes adaptive tuning to step STAPM down.",
+                        "Hot threshold",
+                        "High Temperature (Tctl °C): Reaching or exceeding this CPU temp makes auto tuning step Sustained power (STAPM) down.",
                         &mut a.temp_high_c,
                         1.0..=105.0,
                         " °C",
                     );
                     input(
                         ui,
-                        "Recover below",
-                        "Lower CPU Tctl hysteresis threshold (°C). Temperature must drop below this mark before STAPM can increase again.",
+                        "Cool threshold",
+                        "Recovery Temperature (Hysteresis °C): CPU temp must drop below this mark before Sustained power can step up again.",
                         &mut a.temp_recover_c,
                         0.0..=104.0,
                         " °C",
                     );
                     input(
                         ui,
-                        "High CPU load",
-                        "CPU busy percentage (%) considered high demand; allows stepping STAPM upward when thermal headroom is available.",
+                        "Busy CPU load",
+                        "High CPU Load (%): Usage threshold qualifying as heavy demand so power can step up when temperatures are cool.",
                         &mut a.cpu_high_percent,
                         1.0..=100.0,
                         " %",
                     );
                     input(
                         ui,
-                        "Low CPU load",
-                        "CPU busy percentage (%) below which the system is treated as idle, stretching polling to Idle interval and easing STAPM toward Minimum.",
+                        "Idle CPU load",
+                        "Low CPU Load (%): Usage below this threshold enters idle polling (Idle check) and eases Sustained power toward Minimum.",
                         &mut a.cpu_low_percent,
                         0.0..=99.0,
                         " %",
                     );
                 });
             });
-            panel(&mut cols[1], "Sampling & cooldown", |ui| {
+            panel(&mut cols[1], "Check speed & cooldown", |ui| {
                 egui::Grid::new("timings").show(ui, |ui| {
                     input(
                         ui,
-                        "Base interval",
-                        "Polling interval (ms) used when adaptive performance is active and CPU load is above the idle threshold.",
+                        "Active check",
+                        "Base Sampling Interval (ms): How often auto tuning samples sensors while the CPU is busy.",
                         &mut a.base_interval_ms,
                         250..=120000,
                         " ms",
                     );
                     input(
                         ui,
-                        "Idle interval",
-                        "Slower polling interval (ms) used when CPU is idle to keep background CPU usage near zero.",
+                        "Idle check",
+                        "Idle Sampling Interval (ms): Slower polling interval when CPU is idle to keep background usage near zero.",
                         &mut a.idle_interval_ms,
                         250..=300000,
                         " ms",
                     );
                     input(
                         ui,
-                        "Cooldown",
-                        "Minimum wait time (ms) after any STAPM change or firmware rejection before another adjustment is allowed.",
+                        "Wait between steps",
+                        "Cooldown (ms): Minimum pause after each STAPM change or firmware rejection before making another change.",
                         &mut a.cooldown_ms,
                         0..=600000,
                         " ms",
@@ -135,84 +135,84 @@ impl Workspace {
                 checkbox_with_tip(
                     ui,
                     &mut a.battery_eco_bias,
-                    "Favor efficiency on battery",
-                    "Caps adaptive STAPM to the midpoint between Minimum and Maximum STAPM while unplugged on battery power.",
+                    "Save power on battery",
+                    "Battery Eco Bias: Caps adaptive STAPM to the midpoint between Minimum and Maximum power while unplugged.",
                     true,
                 );
             });
         });
         ui.columns(2, |cols| {
-            panel(&mut cols[0], "Power budget", |ui| {
+            panel(&mut cols[0], "Power range", |ui| {
                 egui::Grid::new("step").show(ui, |ui| {
                     input(
                         ui,
-                        "Adjustment step",
-                        "STAPM power step size (mW) applied per adaptive increase or decrease decision.",
+                        "Step size",
+                        "STAPM Adjustment Step (mW): Power increment or decrement applied per adaptive decision.",
                         &mut a.step_mw,
                         1..=cap,
                         " mW",
                     );
                     input(
                         ui,
-                        "Minimum STAPM",
-                        "Lowest sustained STAPM floor (mW) adaptive tuning is permitted to set (minimum 8000 mW).",
+                        "Minimum power",
+                        "Minimum STAPM (mW): Lowest sustained power floor allowed for auto tuning (minimum 8000 mW).",
                         &mut a.min_stapm_mw,
                         MIN_POWER_LIMIT_MW..=cap,
                         " mW",
                     );
                     input(
                         ui,
-                        "Maximum STAPM",
-                        "Highest sustained STAPM ceiling (mW) adaptive tuning can request, bounded by hardware safety limits.",
+                        "Maximum power",
+                        "Maximum STAPM (mW): Highest sustained power ceiling auto tuning can request within hardware safety caps.",
                         &mut a.max_stapm_mw,
                         MIN_POWER_LIMIT_MW..=cap,
                         " mW",
                     );
                 });
             });
-            panel(&mut cols[1], "Dedicated GPU headroom", |ui| {
+            panel(&mut cols[1], "Dedicated GPU sharing", |ui| {
                 checkbox_with_tip(
                     ui,
                     &mut a.dgpu_headroom_enabled,
-                    "Reserve thermal and power headroom",
-                    "Reduces CPU STAPM when a discrete GPU is active or warm so both chips share chassis cooling and power delivery.",
+                    "Share power with dedicated GPU",
+                    "dGPU Headroom Mode: Lowers CPU power when a discrete GPU is busy or warm so both share chassis cooling and power.",
                     true,
                 );
                 ui.add_enabled_ui(a.dgpu_headroom_enabled, |ui| {
                     egui::Grid::new("gpu").show(ui, |ui| {
                         input(
                             ui,
-                            "Temperature",
-                            "Discrete GPU temperature threshold (°C) triggering CPU power capping when a dGPU temperature sensor is present.",
+                            "GPU temp trigger",
+                            "dGPU Temperature Threshold (°C): Activates CPU capping when a discrete GPU temp sensor is available.",
                             &mut a.dgpu_temp_threshold_c,
                             1.0..=105.0,
                             " °C",
                         );
                         input(
                             ui,
-                            "Utilization",
-                            "Discrete GPU utilization threshold (%) activating CPU power capping during GPU-intensive workloads.",
+                            "GPU load trigger",
+                            "dGPU Utilization Threshold (%): Activates CPU capping during discrete GPU workloads.",
                             &mut a.dgpu_util_threshold_percent,
                             0.0..=100.0,
                             " %",
                         );
                         input(
                             ui,
-                            "CPU cap ratio",
-                            "Fraction (0.01 to 1.0) between Minimum and Maximum STAPM used to cap CPU wattage while dGPU headroom mode is active.",
+                            "CPU power share",
+                            "dGPU CPU Cap Ratio (0.01 to 1.0): Fraction of Minimum-to-Maximum STAPM reserved for CPU during dGPU load.",
                             &mut a.dgpu_cpu_cap_ratio,
                             0.01..=1.0,
                             "",
                         );
                     });
                     if s.telemetry.as_ref().and_then(|t| t.dgpu_temp_c).is_none() {
-                        ui.weak("dGPU temp sensor unavailable; util trigger active if dGPU present.");
+                        ui.weak("Dedicated GPU temp sensor unavailable; load trigger active if dGPU present.");
                     }
                 });
             });
         });
         let issue = if a.enabled && a.max_stapm_mw > cap {
-            Some("Reduce maximum STAPM to the supported hardware limit.")
+            Some("Reduce Maximum power to the supported hardware limit.")
         } else {
             validate(&a)
         };

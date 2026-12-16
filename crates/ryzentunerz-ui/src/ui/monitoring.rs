@@ -17,20 +17,38 @@ pub fn record(history: &mut VecDeque<TelemetrySnapshot>, t: &TelemetrySnapshot) 
 }
 
 type Reading = fn(&TelemetrySnapshot) -> Option<f32>;
-const METRICS: [(&str, &str, Reading); 4] = [
-    ("CPU usage", "%", |t| Some(t.cpu_util_percent)),
-    ("Tctl temperature", "°C", |t| t.tctl_temp_c),
-    ("Package / STAPM power", "W", |t| {
-        t.socket_power_w.or(t.stapm_value_w)
-    }),
-    ("iGPU clock", "MHz", |t| t.igpu_clk_mhz),
+const METRICS: [(&str, &str, &str, Reading); 4] = [
+    (
+        "CPU usage",
+        "CPU Utilization (%): Overall Windows processor load measured via GetSystemTimes.",
+        "%",
+        |t| Some(t.cpu_util_percent),
+    ),
+    (
+        "CPU temp",
+        "Tctl Temperature (°C): AMD CPU die thermal control sensor read from the hardware PM table.",
+        "°C",
+        |t| t.tctl_temp_c,
+    ),
+    (
+        "Power draw",
+        "Socket / STAPM Power (W): Live package power draw reported by the hardware PM table.",
+        "W",
+        |t| t.socket_power_w.or(t.stapm_value_w),
+    ),
+    (
+        "Graphics speed",
+        "iGPU Clock (MHz): Live integrated Radeon GPU frequency read from the hardware PM table.",
+        "MHz",
+        |t| t.igpu_clk_mhz,
+    ),
 ];
 
 pub fn show(ui: &mut Ui, s: &CoreStatusSnapshot, history: &VecDeque<TelemetrySnapshot>) {
     let source = match s.telemetry.as_ref().map(|t| t.source) {
         Some(TelemetrySource::Mock) => "Mock Mode",
-        Some(TelemetrySource::PmTableAndWin32) => "PM table + Win32",
-        Some(TelemetrySource::Win32Only) => "Win32 only",
+        Some(TelemetrySource::PmTableAndWin32) => "Hardware sensors + Windows",
+        Some(TelemetrySource::Win32Only) => "Windows only",
         None if s.is_mock => "Mock Mode",
         None => "Unavailable",
     };
@@ -39,8 +57,8 @@ pub fn show(ui: &mut Ui, s: &CoreStatusSnapshot, history: &VecDeque<TelemetrySna
     ));
     for row in METRICS.chunks(2) {
         ui.columns(2, |cols| {
-            for (col, &(name, unit, read)) in cols.iter_mut().zip(row) {
-                panel(col, name, |ui| {
+            for (col, &(name, help, unit, read)) in cols.iter_mut().zip(row) {
+                panel_with_tip(col, name, help, |ui| {
                     let value = s.telemetry.as_ref().and_then(read);
                     ui.label(
                         RichText::new(numeric(value.map(f64::from), unit))

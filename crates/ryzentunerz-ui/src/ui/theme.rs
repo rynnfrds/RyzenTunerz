@@ -120,6 +120,25 @@ pub fn panel(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) {
         });
 }
 
+pub fn panel_with_tip(ui: &mut Ui, title: &str, help: &str, body: impl FnOnce(&mut Ui)) {
+    let c = colors(ui);
+    Frame::new()
+        .fill(c.paper)
+        .stroke((1.0, c.line))
+        .corner_radius(4)
+        .inner_margin(16)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(RichText::new(title).strong().size(16.0));
+                info_tip(ui, help);
+            });
+            ui.add_space(4.0);
+            body(ui);
+        });
+}
+
 pub fn primary(ui: &mut Ui, label: &str) -> bool {
     let c = colors(ui);
     ui.add(Button::new(RichText::new(label).strong().color(c.canvas)).fill(c.ink))

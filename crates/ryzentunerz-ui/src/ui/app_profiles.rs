@@ -2,7 +2,7 @@ use super::*;
 
 impl Workspace {
     pub(super) fn rules(&mut self, ui: &mut Ui, s: &CoreStatusSnapshot) {
-        panel(ui, "Foreground override", |ui| {
+        panel(ui, "Active app override", |ui| {
             if let Some(app) = &s.active_app_override {
                 ui.strong(format!(
                     "{}   /   {}",
@@ -111,14 +111,14 @@ impl Workspace {
                 label_with_tip(
                     ui,
                     "Rule name",
-                    "Display label identifying this application rule in the list and foreground status.",
+                    "Rule Name: Friendly label identifying this rule in the list and active status.",
                 );
                 ui.text_edit_singleline(&mut rule.name);
                 ui.end_row();
                 label_with_tip(
                     ui,
-                    "Executable pattern",
-                    "Target .exe filename (e.g. game.exe) or full executable path detected from foreground window changes without process injection.",
+                    "App file",
+                    "Executable Pattern: Target .exe filename (e.g. game.exe) or full executable path watched via foreground window events (no process injection).",
                 );
                 ui.horizontal(|ui| {
                     ui.add(egui::TextEdit::singleline(&mut rule.exe_pattern).desired_width(320.0));
@@ -139,8 +139,8 @@ impl Workspace {
                 ui.end_row();
                 label_with_tip(
                     ui,
-                    "Match",
-                    "Filename matches any binary with that name; Full path matches only the exact file location.",
+                    "Match mode",
+                    "Path Match Mode: Filename matches any .exe with that name; Full path matches only the exact executable location.",
                 );
                 ui.horizontal(|ui| {
                     if ui
@@ -159,8 +159,8 @@ impl Workspace {
                 ui.end_row();
                 label_with_tip(
                     ui,
-                    "Target profile",
-                    "Profile applied automatically while this executable is in the foreground. The previous profile is restored afterward.",
+                    "Profile to apply",
+                    "Target Profile: Profile applied automatically while this app is in the foreground. Your previous profile is restored afterward.",
                 );
                 egui::ComboBox::from_id_salt("target")
                     .selected_text(profile_name(s, &rule.profile_id))
@@ -173,14 +173,14 @@ impl Workspace {
                 label_with_tip(
                     ui,
                     "Priority",
-                    "Higher numbers take precedence if more than one rule matches.",
+                    "Rule Priority: Higher numeric priority wins if multiple enabled rules match.",
                 );
                 ui.add(egui::DragValue::new(&mut rule.priority));
                 ui.end_row();
                 label_with_tip(
                     ui,
                     "Enabled",
-                    "Whether foreground window monitoring evaluates and activates this rule.",
+                    "Rule Enabled: Toggles whether foreground window monitoring evaluates and activates this rule.",
                 );
                 ui.checkbox(&mut rule.enabled, "Use this rule");
                 ui.end_row();

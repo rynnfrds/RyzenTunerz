@@ -15,7 +15,7 @@ pub const HIGH_PERFORMANCE_PLAN: &str = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
 pub enum PowerError {
     #[error("Unknown or invalid power plan: {0}")]
     InvalidPlan(String),
-    #[error("Power Mode requires the Balanced plan and Windows overlay support")]
+    #[error("Power Mode requires a Balanced-based power plan and Windows overlay support")]
     OverlayUnsupported,
     #[error("Processor states must be in 0..=100, with minimum <= maximum")]
     InvalidRange,
@@ -33,6 +33,9 @@ fn validate(min: Option<u8>, max: Option<u8>) -> Result<(), PowerError> {
 
 pub trait PowerProvider: Send + Sync {
     fn read_state(&self) -> Result<PowerState, PowerError>;
+    fn plan_supports_overlay(&self, guid: &str, _ac_online: bool) -> bool {
+        guid.eq_ignore_ascii_case(BALANCED_PLAN)
+    }
     fn set_power_mode(&mut self, mode: WindowsPowerMode) -> Result<(), PowerError>;
     fn set_power_plan(&mut self, guid: &str) -> Result<(), PowerError>;
     fn set_processor_settings(
@@ -50,7 +53,7 @@ pub trait PowerProvider: Send + Sync {
     ) -> Result<(), PowerError> {
         validate(cfg.min_processor_state, cfg.max_processor_state)?;
         if let Some(guid) = cfg.power_plan_guid.as_deref() {
-            if cfg.power_mode.is_some() && !guid.eq_ignore_ascii_case(BALANCED_PLAN) {
+            if cfg.power_mode.is_some() && !self.plan_supports_overlay(guid, ac_online) {
                 return Err(PowerError::OverlayUnsupported);
             }
             self.set_power_plan(guid)?;
@@ -104,6 +107,7 @@ pub trait PowerProvider: Send + Sync {
 pub struct MockPowerProvider {
     pub state: PowerState,
     other_plan: PowerState,
+    overlay_plans: Vec<String>,
 }
 
 impl Default for MockPowerProvider {
@@ -137,13 +141,37 @@ impl Default for MockPowerProvider {
         for plan in &mut other_plan.available_plans {
             plan.is_active = !plan.is_active;
         }
-        Self { state, other_plan }
+        Self {
+            state,
+            other_plan,
+            overlay_plans: vec![BALANCED_PLAN.into()],
+        }
     }
 }
 
 impl MockPowerProvider {
     pub fn new() -> Self {
         Self::default()
+    }
+    pub fn with_custom_balanced_plan(guid: &str, name: &str) -> Self {
+        let mut provider = Self::default();
+        provider.overlay_plans.push(guid.into());
+        provider.other_plan.active_plan_guid = guid.into();
+        provider.other_plan.active_plan_name = name.into();
+        provider.other_plan.overlay_supported_on_active_plan = true;
+        if let Some(slot) = provider.state.available_plans.get_mut(1) {
+            slot.guid = guid.into();
+            slot.name = name.into();
+        }
+        if let Some(slot) = provider.other_plan.available_plans.get_mut(1) {
+            slot.guid = guid.into();
+            slot.name = name.into();
+            slot.is_active = true;
+        }
+        if let Some(slot) = provider.other_plan.available_plans.first_mut() {
+            slot.is_active = false;
+        }
+        provider
     }
     pub fn set_ac_online(&mut self, online: bool) {
         self.state.ac_online = online;
@@ -153,6 +181,11 @@ impl MockPowerProvider {
 impl PowerProvider for MockPowerProvider {
     fn read_state(&self) -> Result<PowerState, PowerError> {
         Ok(self.state.clone())
+    }
+    fn plan_supports_overlay(&self, guid: &str, _ac_online: bool) -> bool {
+        self.overlay_plans
+            .iter()
+            .any(|plan| plan.eq_ignore_ascii_case(guid))
     }
 
     fn set_power_mode(&mut self, mode: WindowsPowerMode) -> Result<(), PowerError> {
@@ -285,5 +318,24 @@ mod tests {
         };
         assert!(p.apply_windows_config(&cfg, true).is_err());
         assert_eq!(p.state.active_plan_guid, BALANCED_PLAN);
+    }
+
+    #[test]
+    fn custom_balanced_personality_plan_supports_overlay() {
+        let oem_guid = "1ca707e5-02a5-45b8-9fa6-911f20ed938e";
+        let mut p = MockPowerProvider::with_custom_balanced_plan(oem_guid, "Laptop");
+        let cfg = WindowsPowerConfig {
+            power_plan_guid: Some(oem_guid.into()),
+            power_mode: Some(WindowsPowerMode::BestPowerEfficiency),
+            ..Default::default()
+        };
+        p.apply_windows_config(&cfg, true).unwrap();
+        let state = p.read_state().unwrap();
+        assert_eq!(state.active_plan_guid, oem_guid);
+        assert!(state.overlay_supported_on_active_plan);
+        assert_eq!(
+            state.active_power_mode,
+            WindowsPowerMode::BestPowerEfficiency
+        );
     }
 }

@@ -37,14 +37,14 @@ pub fn show(ui: &mut Ui, s: &CoreStatusSnapshot) {
                 .show(ui, |ui| {
                     field_with_tip(
                         ui,
-                        "Active profile",
-                        "User-selected base profile before any automatic app rule override.",
+                        "Selected profile",
+                        "Active Profile: Base profile you chose before any automatic app rule override.",
                         profile_name(s, &s.active_profile_id),
                     );
                     field_with_tip(
                         ui,
-                        "Effective profile",
-                        "Profile currently enforced on the system (may come from an active Application Profile rule).",
+                        "Running profile",
+                        "Effective Profile: Profile currently enforced on the system (may come from an active App Profile rule).",
                         profile_name(s, &s.effective_profile_id),
                     );
                     let power = match (p.ac_online, p.battery_percent) {
@@ -58,37 +58,37 @@ pub fn show(ui: &mut Ui, s: &CoreStatusSnapshot) {
                     field_with_tip(
                         ui,
                         "Windows plan",
-                        "Active Windows Power Plan GUID/scheme. Power Mode overlays only take effect when set to Balanced.",
+                        "Windows Power Plan: Active Windows power scheme. Power Mode works on Balanced and Balanced-based plans (such as Laptop).",
                         &p.active_plan_name,
                     );
                     field_with_tip(
                         ui,
                         "Power mode",
-                        "Active Windows Power Mode slider overlay controlling scheduler efficiency vs performance bias.",
+                        "Windows Power Mode: Efficiency vs performance slider overlay (PowerSetActiveOverlayScheme). Works on Balanced-based power plans.",
                         p.active_power_mode.display_name(),
                     );
                 });
         });
     });
-    panel(ui, "Backend & security", |ui| {
+    panel(ui, "Tuning engine & status", |ui| {
         let c = colors(ui);
         ui.horizontal_wrapped(|ui| {
             ui.label(s.backend.kind.display_name());
             if !s.is_mock {
                 for (text, help, value) in [
                     (
-                        "Elevated",
-                        "Whether the core service runs as Administrator (required for SMU hardware tuning).",
+                        "Admin access",
+                        "Elevated Privileges: Whether the core service runs as Administrator (required for low-level SMU processor tuning).",
                         s.security.is_elevated,
                     ),
                     (
-                        "PawnIO running",
-                        "Whether the PawnIO kernel service is active on this machine.",
+                        "Driver service",
+                        "PawnIO Kernel Service: Whether the PawnIO Windows kernel driver service is currently active.",
                         s.security.pawnio_service_running,
                     ),
                     (
-                        "PM table ready",
-                        "Whether RyzenAdj can read live SMU power and thermal metrics from the hardware PM table.",
+                        "Hardware sensors",
+                        "PM Table Ready: Whether RyzenAdj can read live wattage, temperature, and clock metrics from the processor Power Metrics (PM) table.",
                         s.backend.pm_table_ready,
                     ),
                 ] {
@@ -109,50 +109,50 @@ pub fn show(ui: &mut Ui, s: &CoreStatusSnapshot) {
         let t = s.telemetry.as_ref();
         let metrics = [
             (
-                "Tctl",
-                "CPU die control temperature (Tctl) used by AMD thermal management and throttling.",
+                "CPU temp",
+                "Tctl Temperature: Primary AMD CPU die control temperature used for thermal throttling (°C).",
                 t.and_then(|v| v.tctl_temp_c),
                 "°C",
             ),
             (
-                "Socket",
-                "Total APU/CPU package power draw (PPT) reported by the PM table.",
+                "Total power",
+                "Socket / Package Power (PPT): Total electrical power drawn by CPU and integrated graphics (W).",
                 t.and_then(|v| v.socket_power_w),
                 "W",
             ),
             (
-                "STAPM",
-                "Current Skin Temperature Aware Power Management (sustained) thermal/power budget usage.",
+                "Sustained draw",
+                "STAPM Value: Current Skin Temperature Aware Power Management rolling average wattage (W).",
                 t.and_then(|v| v.stapm_value_w),
                 "W",
             ),
             (
-                "Core average",
-                "Mean clock speed across all physical CPU cores.",
+                "Avg CPU speed",
+                "Core Average Clock: Mean operating clock speed across all physical CPU cores (MHz).",
                 t.and_then(|v| v.core_avg_clk_mhz),
                 "MHz",
             ),
             (
-                "Core peak",
-                "Highest clock frequency currently measured on any single CPU core.",
+                "Peak CPU speed",
+                "Core Peak Clock: Highest clock frequency currently reached on any single CPU core (MHz).",
                 t.and_then(|v| v.core_max_clk_mhz),
                 "MHz",
             ),
             (
-                "iGPU clock",
-                "Current integrated Radeon GPU graphics clock speed.",
+                "Graphics speed",
+                "iGPU Clock: Current operating frequency of the integrated Radeon GPU (MHz).",
                 t.and_then(|v| v.igpu_clk_mhz),
                 "MHz",
             ),
             (
-                "iGPU temp",
-                "Current integrated GPU thermal sensor reading.",
+                "Graphics temp",
+                "iGPU Temperature: Current thermal sensor reading for the integrated Radeon GPU (°C).",
                 t.and_then(|v| v.igpu_temp_c),
                 "°C",
             ),
             (
                 "CPU usage",
-                "System-wide CPU busy percentage measured via Windows GetSystemTimes.",
+                "CPU Utilization: System-wide processor busy percentage measured via Windows GetSystemTimes (%).",
                 t.map(|v| v.cpu_util_percent),
                 "%",
             ),
@@ -194,7 +194,8 @@ pub fn readback(ui: &mut Ui, s: &CoreStatusSnapshot) {
                     ui.end_row();
                     for e in &r.entries {
                         use ApplyParamStatus::*;
-                        ui.label(&e.name);
+                        let (friendly, tip) = crate::values::param_display(&e.name);
+                        label_with_tip(ui, friendly, tip);
                         ui.monospace(numeric(e.requested, &e.unit));
                         ui.monospace(numeric(e.actual, &e.unit));
                         ui.vertical(|ui| {

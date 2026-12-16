@@ -204,12 +204,17 @@ fn readback_status_badge_stays_single_line() {
     let output = last.unwrap();
     let rows: Vec<usize> = output
         .shapes
-        .into_iter()
-        .filter_map(|s| match s.shape {
+        .iter()
+        .filter_map(|s| match &s.shape {
             egui::Shape::Text(t) if t.galley.text() == "Applied" => Some(t.galley.rows.len()),
             _ => None,
         })
         .collect();
+    let has_friendly_name = output.shapes.iter().any(|s| match &s.shape {
+        egui::Shape::Text(t) => t.galley.text() == "Sustained power",
+        _ => false,
+    });
+    assert!(has_friendly_name);
     assert!(!rows.is_empty());
     assert!(rows.into_iter().all(|count| count == 1));
 }
