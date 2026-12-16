@@ -164,3 +164,52 @@ fn overview_labels_virtual_integrated_and_discrete_gpus_distinctly() {
     assert!(texts.iter().any(|t| t == "Virtual GPU"));
     assert!(texts.iter().any(|t| t == "Discrete GPU"));
 }
+
+#[test]
+fn readback_status_badge_stays_single_line() {
+    let ctx = egui::Context::default();
+    let mut snapshot = demo();
+    snapshot.requested_vs_actual = Some(RequestedVsActual {
+        applied_at_unix_ms: 1_700_000_000_000,
+        profile_id: "oem-default".into(),
+        entries: vec![ParamReadback {
+            name: "stapm_limit_mw".into(),
+            requested: Some(45000.0),
+            actual: Some(45000.0),
+            unit: "mW".into(),
+            status: ApplyParamStatus::Applied,
+            detail: None,
+        }],
+        ..Default::default()
+    });
+    let mut screen = Workspace {
+        page: Page::Overview,
+        ..Default::default()
+    };
+    let mut last = None;
+    for _ in 0..3 {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(920.0, 1200.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            ui.add_enabled_ui(true, |ui| screen.content(ui, &snapshot));
+        });
+        out.textures_delta.clear();
+        last = Some(out);
+    }
+    let output = last.unwrap();
+    let rows: Vec<usize> = output
+        .shapes
+        .into_iter()
+        .filter_map(|s| match s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Applied" => Some(t.galley.rows.len()),
+            _ => None,
+        })
+        .collect();
+    assert!(!rows.is_empty());
+    assert!(rows.into_iter().all(|count| count == 1));
+}

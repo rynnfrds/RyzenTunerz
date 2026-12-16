@@ -132,7 +132,7 @@ pub fn status(ui: &mut Ui, label: &str, color: Color) {
         .inner_margin(Margin::symmetric(8, 3))
         .corner_radius(3)
         .show(ui, |ui| {
-            ui.label(RichText::new(label).size(12.0).color(color));
+            ui.add(Label::new(RichText::new(label).size(12.0).color(color)).extend());
         });
 }
 
