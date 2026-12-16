@@ -11,16 +11,14 @@ const MODES: [WindowsPowerMode; 3] = [
 fn parameter<T: egui::emath::Numeric>(
     ui: &mut Ui,
     label: &str,
+    help: &str,
     slot: &mut Option<T>,
     range: RangeInclusive<T>,
     initial: T,
     enabled: bool,
 ) {
     let mut checked = slot.is_some();
-    if ui
-        .add_enabled(enabled, egui::Checkbox::new(&mut checked, label))
-        .changed()
-    {
+    if checkbox_with_tip(ui, &mut checked, label, help, enabled).changed() {
         *slot = checked.then_some(initial);
     }
     if let Some(value) = slot {
@@ -60,7 +58,8 @@ fn valid_power_hierarchy(t: &TuningParams) -> bool {
 fn can_apply(t: &TuningParams, s: &CoreStatusSnapshot) -> bool {
     let consent = &s.config.consent;
     valid_power_hierarchy(t)
-        && (t.igpu_clock_mhz.is_none() || (s.capabilities.igpu_clock && consent.igpu_clock_accepted))
+        && (t.igpu_clock_mhz.is_none()
+            || (s.capabilities.igpu_clock && consent.igpu_clock_accepted))
         && (t.co_all_core.is_none()
             || (s.capabilities.curve_optimizer_all_core && consent.curve_optimizer_accepted))
 }
@@ -81,9 +80,9 @@ fn boost(ui: &mut Ui, w: &mut WindowsPowerConfig) {
         });
 }
 
-fn state(ui: &mut Ui, name: &str, value: &mut Option<u8>, default: u8) {
+fn state(ui: &mut Ui, name: &str, help: &str, value: &mut Option<u8>, default: u8) {
     let mut enabled = value.is_some();
-    if ui.checkbox(&mut enabled, name).changed() {
+    if checkbox_with_tip(ui, &mut enabled, name, help, true).changed() {
         *value = enabled.then_some(default);
     }
     if let Some(v) = value {
@@ -98,10 +97,29 @@ fn valid_states(w: &WindowsPowerConfig) -> bool {
 fn windows_fields(ui: &mut Ui, w: &mut WindowsPowerConfig, c: &Capabilities) {
     ui.horizontal_wrapped(|ui| {
         ui.add_enabled_ui(c.cpu_boost_mode, |ui| {
-            boost(ui, w);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                boost(ui, w);
+                info_tip(
+                    ui,
+                    "Processor Performance Boost Mode: controls how aggressively Windows allows CPU turbo/precision boost above base clock.",
+                );
+            });
         });
-        state(ui, "Min", &mut w.min_processor_state, 5);
-        state(ui, "Max", &mut w.max_processor_state, 100);
+        state(
+            ui,
+            "Min",
+            "Minimum Processor State (%): floor for OS CPU performance P-states (0 to 100%).",
+            &mut w.min_processor_state,
+            5,
+        );
+        state(
+            ui,
+            "Max",
+            "Maximum Processor State (%): ceiling for OS CPU performance P-states. Values below 100% can suppress boost.",
+            &mut w.max_processor_state,
+            100,
+        );
     });
     if !valid_states(w) {
         ui.colored_label(colors(ui).warning, "Minimum must not exceed maximum.");
@@ -234,6 +252,7 @@ impl Workspace {
                         parameter(
                             ui,
                             "STAPM limit (mW)",
+                            "Sustained Package Power Limit (Skin Temperature Aware Power Management). Controls long-term average APU power budget and must stay <= Slow PPT.",
                             &mut t.stapm_limit_mw,
                             MIN_POWER_LIMIT_MW..=max,
                             15000,
@@ -242,6 +261,7 @@ impl Workspace {
                         parameter(
                             ui,
                             "Fast PPT (mW)",
+                            "Short-duration Package Power Tracking burst limit for transient spikes (a few seconds). Must satisfy Fast PPT >= Slow PPT.",
                             &mut t.fast_limit_mw,
                             MIN_POWER_LIMIT_MW..=ppt,
                             25000,
@@ -250,6 +270,7 @@ impl Workspace {
                         parameter(
                             ui,
                             "Slow PPT (mW)",
+                            "Medium-duration Package Power Tracking limit between Fast bursts and sustained STAPM. Must satisfy STAPM <= Slow PPT <= Fast PPT.",
                             &mut t.slow_limit_mw,
                             MIN_POWER_LIMIT_MW..=ppt,
                             20000,
@@ -258,6 +279,7 @@ impl Workspace {
                         parameter(
                             ui,
                             "Tctl temperature (°C)",
+                            "Target CPU die control temperature ceiling. The SMU throttles power and frequency as temperature approaches this limit.",
                             &mut t.tctl_temp_c,
                             MIN_TCTL_TEMP_C..=MAX_TCTL_TEMP_C,
                             80,
@@ -266,6 +288,7 @@ impl Workspace {
                         parameter(
                             ui,
                             "STAPM time (s)",
+                            "Time constant in seconds governing how fast STAPM thermal budget accumulates under sustained load.",
                             &mut t.stapm_time_s,
                             MIN_TIME_CONSTANT_S..=MAX_TIME_CONSTANT_S,
                             100,
@@ -274,6 +297,7 @@ impl Workspace {
                         parameter(
                             ui,
                             "Slow time (s)",
+                            "Time constant in seconds controlling how long Slow PPT is sustained before tapering down to STAPM.",
                             &mut t.slow_time_s,
                             MIN_TIME_CONSTANT_S..=MAX_TIME_CONSTANT_S,
                             10,
@@ -282,6 +306,7 @@ impl Workspace {
                         parameter(
                             ui,
                             "iGPU clock (MHz)",
+                            "Forced integrated Radeon GPU graphics clock target (MHz). Requires hardware risk consent and may be unsupported on some firmwares.",
                             &mut t.igpu_clock_mhz,
                             MIN_IGPU_CLOCK_MHZ..=MAX_IGPU_CLOCK_MHZ,
                             1000,
@@ -290,6 +315,7 @@ impl Workspace {
                         parameter(
                             ui,
                             "Curve Optimizer all-core (steps)",
+                            "All-core negative voltage offset (-30 to 0 steps; mV per step varies by chip). Lowers power/heat at a clock, but excessive negative values can crash.",
                             &mut t.co_all_core,
                             MIN_CO_ALL_CORE..=MAX_CO_ALL_CORE,
                             0,
@@ -353,45 +379,60 @@ impl Workspace {
                                             .map(|p| p.name.as_str())
                                             .unwrap_or(id)
                                     })
-                                    .unwrap_or("Keep current plan");
-                                ComboBox::from_id_salt("profile plan")
-                                    .selected_text(selected)
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(
-                                            &mut w.power_plan_guid,
-                                            None,
-                                            "Keep current plan",
-                                        );
-                                        for p in &s.power.available_plans {
+                                    .unwrap_or("Keep current plan")
+                                    .to_owned();
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    ComboBox::from_id_salt("profile plan")
+                                        .selected_text(selected)
+                                        .show_ui(ui, |ui| {
                                             ui.selectable_value(
                                                 &mut w.power_plan_guid,
-                                                Some(p.guid.clone()),
-                                                &p.name,
+                                                None,
+                                                "Keep current plan",
                                             );
-                                        }
-                                    });
+                                            for p in &s.power.available_plans {
+                                                ui.selectable_value(
+                                                    &mut w.power_plan_guid,
+                                                    Some(p.guid.clone()),
+                                                    &p.name,
+                                                );
+                                            }
+                                        });
+                                    info_tip(
+                                        ui,
+                                        "Optional Windows Power Plan activated automatically whenever this profile is applied.",
+                                    );
+                                });
                             });
                             ui.add_enabled_ui(c.windows_power_mode, |ui| {
-                                ComboBox::from_id_salt("profile mode")
-                                    .selected_text(
-                                        w.power_mode
-                                            .map(|m| m.display_name())
-                                            .unwrap_or("Keep current mode"),
-                                    )
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(
-                                            &mut w.power_mode,
-                                            None,
-                                            "Keep current mode",
-                                        );
-                                        for mode in MODES {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    ComboBox::from_id_salt("profile mode")
+                                        .selected_text(
+                                            w.power_mode
+                                                .map(|m| m.display_name())
+                                                .unwrap_or("Keep current mode"),
+                                        )
+                                        .show_ui(ui, |ui| {
                                             ui.selectable_value(
                                                 &mut w.power_mode,
-                                                Some(mode),
-                                                mode.display_name(),
+                                                None,
+                                                "Keep current mode",
                                             );
-                                        }
-                                    });
+                                            for mode in MODES {
+                                                ui.selectable_value(
+                                                    &mut w.power_mode,
+                                                    Some(mode),
+                                                    mode.display_name(),
+                                                );
+                                            }
+                                        });
+                                    info_tip(
+                                        ui,
+                                        "Optional Windows Power Mode overlay applied with this profile (only effective when Balanced plan is active).",
+                                    );
+                                });
                             });
                         });
                         windows_fields(ui, w, c);
@@ -457,7 +498,11 @@ impl Workspace {
             egui::Grid::new("power")
                 .spacing([24.0, 8.0])
                 .show(ui, |ui| {
-                    ui.label("Windows Power Plan");
+                    label_with_tip(
+                        ui,
+                        "Windows Power Plan",
+                        "Selects the active Windows power scheme (for example Balanced or OEM Laptop). Separate from Power Mode overlays.",
+                    );
                     ui.add_enabled_ui(
                         c.windows_power_plan && !p.available_plans.is_empty(),
                         |ui| {
@@ -481,7 +526,11 @@ impl Workspace {
                         },
                     );
                     ui.end_row();
-                    ui.label("Windows Power Mode");
+                    label_with_tip(
+                        ui,
+                        "Windows Power Mode",
+                        "Windows power slider overlay (Best Power Efficiency, Balanced, Best Performance). Windows only enables overlays when the Balanced plan is active.",
+                    );
                     ui.add_enabled_ui(
                         c.windows_power_mode && p.overlay_supported_on_active_plan,
                         |ui| {

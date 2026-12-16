@@ -13,10 +13,10 @@ use crate::{
 };
 use ipc_server::{IpcEnvelope, IpcServerHandle, send_ipc_request, spawn_ipc_server};
 use ryzentunerz_common::{
-    ActiveAppOverride, AppRule, ApplyParamStatus, Capabilities, CoreStatusSnapshot,
-    EventLogEntry, EventSeverity, HardwareInfo, IpcRequest, IpcResponse, MOCK_PIPE_NAME, PIPE_NAME,
-    PowerState, ProfileKind, RequestedVsActual, RyzenTunerzConfig, SecurityStatus,
-    TelemetrySnapshot, TuningParams, WindowsPowerConfig,
+    ActiveAppOverride, AppRule, ApplyParamStatus, Capabilities, CoreStatusSnapshot, EventLogEntry,
+    EventSeverity, HardwareInfo, IpcRequest, IpcResponse, MOCK_PIPE_NAME, PIPE_NAME, PowerState,
+    ProfileKind, RequestedVsActual, RyzenTunerzConfig, SecurityStatus, TelemetrySnapshot,
+    TuningParams, WindowsPowerConfig,
 };
 use std::{
     collections::VecDeque,
@@ -411,9 +411,10 @@ impl CoreApp {
     }
 
     pub fn effective_profile_id(&self) -> String {
-        self.active_app_override
-            .as_ref()
-            .map_or_else(|| self.config.active_profile_id.clone(), |o| o.profile_id.clone())
+        self.active_app_override.as_ref().map_or_else(
+            || self.config.active_profile_id.clone(),
+            |o| o.profile_id.clone(),
+        )
     }
 
     pub fn backend_mut(&mut self) -> &mut dyn HardwareBackend {
@@ -498,7 +499,10 @@ impl CoreApp {
             self.push_event(
                 EventSeverity::Warning,
                 "config",
-                format!("Failed to save config {}: {err}", self.config_path.display()),
+                format!(
+                    "Failed to save config {}: {err}",
+                    self.config_path.display()
+                ),
             );
         }
     }
@@ -567,7 +571,8 @@ impl CoreApp {
         )
         .map_err(|e| e.to_string())?;
 
-        if let Err(err) = self.apply_windows_power_safe(&profile.windows_power, &mut report.warnings)
+        if let Err(err) =
+            self.apply_windows_power_safe(&profile.windows_power, &mut report.warnings)
         {
             report
                 .warnings
@@ -637,7 +642,11 @@ impl CoreApp {
         self.last_verified_limits = verified_limits_from_report(&report);
         self.last_applied_source = Some(LastAppliedSource::Profile("oem_default".into()));
         self.requested_vs_actual = Some(report.clone());
-        self.push_event(EventSeverity::Info, "safety", "Restored OEM default settings");
+        self.push_event(
+            EventSeverity::Info,
+            "safety",
+            "Restored OEM default settings",
+        );
         self.save_config();
         self.sync_tray();
         Ok(report)
@@ -689,7 +698,9 @@ impl CoreApp {
                                             self.push_event(
                                                 EventSeverity::Error,
                                                 "safety",
-                                                format!("Re-apply ad-hoc after sleep failed: {err}"),
+                                                format!(
+                                                    "Re-apply ad-hoc after sleep failed: {err}"
+                                                ),
                                             );
                                         }
                                     }
@@ -790,10 +801,10 @@ impl CoreApp {
                 {
                     return;
                 }
-                let previous = self
-                    .active_app_override
-                    .as_ref()
-                    .map_or_else(|| self.config.active_profile_id.clone(), |o| o.previous_profile_id.clone());
+                let previous = self.active_app_override.as_ref().map_or_else(
+                    || self.config.active_profile_id.clone(),
+                    |o| o.previous_profile_id.clone(),
+                );
                 match self.apply_profile_internal(&rule.profile_id, true) {
                     Ok(_) => {
                         self.active_app_override = Some(ActiveAppOverride {
@@ -903,10 +914,7 @@ impl CoreApp {
             &self.config.consent,
         ) {
             Ok(report) => {
-                let entry = report
-                    .entries
-                    .iter()
-                    .find(|e| e.name == "stapm_limit_mw");
+                let entry = report.entries.iter().find(|e| e.name == "stapm_limit_mw");
                 let succeeded = entry.is_some_and(|e| {
                     matches!(
                         e.status,
@@ -917,13 +925,16 @@ impl CoreApp {
                     .and_then(|e| e.actual)
                     .filter(|v| v.is_finite() && *v > 0.0)
                     .map(|v| v.round() as u32);
-                self.adaptive_engine
-                    .record_outcome(now_ms, applied_mw, proposal.clone(), succeeded);
+                self.adaptive_engine.record_outcome(
+                    now_ms,
+                    applied_mw,
+                    proposal.clone(),
+                    succeeded,
+                );
                 self.requested_vs_actual = Some(report);
 
                 if succeeded {
-                    if let (Some(verified), Some(mw)) =
-                        (&mut self.last_verified_limits, applied_mw)
+                    if let (Some(verified), Some(mw)) = (&mut self.last_verified_limits, applied_mw)
                     {
                         verified.stapm_limit_mw = Some(mw);
                     }
@@ -1035,7 +1046,11 @@ impl CoreApp {
 
     fn launch_ui_process(&mut self) {
         let Ok(exe) = env::current_exe() else {
-            self.push_event(EventSeverity::Error, "ui", "Cannot resolve current executable path");
+            self.push_event(
+                EventSeverity::Error,
+                "ui",
+                "Cannot resolve current executable path",
+            );
             return;
         };
         let ui_exe = exe.with_file_name("ryzentunerz-ui.exe");
@@ -1094,9 +1109,12 @@ impl CoreApp {
                 }
             }
             IpcRequest::UpsertProfile { profile } => {
-                if let Err(err) =
-                    safety::validate_tuning_params(&profile.tuning, &self.hardware, &self.capabilities, &self.config.consent)
-                {
+                if let Err(err) = safety::validate_tuning_params(
+                    &profile.tuning,
+                    &self.hardware,
+                    &self.capabilities,
+                    &self.config.consent,
+                ) {
                     return (
                         IpcResponse::Error {
                             code: "invalid_tuning".into(),
@@ -1157,20 +1175,23 @@ impl CoreApp {
             IpcRequest::DuplicateProfile {
                 source_id,
                 new_name,
-            } => match profiles::duplicate_profile(&mut self.config.profiles, &source_id, &new_name) {
-                Ok(_) => {
-                    self.save_config();
-                    self.sync_tray();
-                    (IpcResponse::Status(Box::new(self.status_snapshot())), false)
+            } => {
+                match profiles::duplicate_profile(&mut self.config.profiles, &source_id, &new_name)
+                {
+                    Ok(_) => {
+                        self.save_config();
+                        self.sync_tray();
+                        (IpcResponse::Status(Box::new(self.status_snapshot())), false)
+                    }
+                    Err(err) => (
+                        IpcResponse::Error {
+                            code: "duplicate_profile_failed".into(),
+                            message: err.to_string(),
+                        },
+                        false,
+                    ),
                 }
-                Err(err) => (
-                    IpcResponse::Error {
-                        code: "duplicate_profile_failed".into(),
-                        message: err.to_string(),
-                    },
-                    false,
-                ),
-            },
+            }
             IpcRequest::ImportProfileToml { toml_content } => {
                 match profiles::import_profile_toml(&mut self.config.profiles, &toml_content) {
                     Ok(imported) => {
@@ -1448,7 +1469,11 @@ impl CoreApp {
                 );
                 profiles::ensure_builtin_profiles(&mut self.config.profiles, &snap, &self.hardware);
                 self.config.oem_snapshot = Some(snap);
-                self.push_event(EventSeverity::Info, "safety", "Recaptured OEM baseline snapshot");
+                self.push_event(
+                    EventSeverity::Info,
+                    "safety",
+                    "Recaptured OEM baseline snapshot",
+                );
                 self.save_config();
                 self.sync_tray();
                 (IpcResponse::Status(Box::new(self.status_snapshot())), false)
@@ -1590,8 +1615,18 @@ pub fn run_daemon(is_mock: bool, explicit_config: Option<&Path>) -> Result<(), C
     let mut ipc_server: IpcServerHandle =
         spawn_ipc_server(pipe_name, ipc_tx).map_err(|e| CoreError::Ipc(e.to_string()))?;
 
-    let _tray_relay = spawn_relay("RyzenTunerz tray relay", tray_cmd_rx, core_tx.clone(), CoreMsg::Tray);
-    let _evt_relay = spawn_relay("RyzenTunerz event relay", sys_evt_rx, core_tx.clone(), CoreMsg::System);
+    let _tray_relay = spawn_relay(
+        "RyzenTunerz tray relay",
+        tray_cmd_rx,
+        core_tx.clone(),
+        CoreMsg::Tray,
+    );
+    let _evt_relay = spawn_relay(
+        "RyzenTunerz event relay",
+        sys_evt_rx,
+        core_tx.clone(),
+        CoreMsg::System,
+    );
     let _ipc_relay = spawn_relay("RyzenTunerz IPC relay", ipc_rx, core_tx, CoreMsg::Ipc);
 
     let mut next_adaptive_deadline: Option<Instant> = None;
@@ -1673,12 +1708,31 @@ pub fn run_smoke_test() -> Result<(), CoreError> {
 
     println!("=== RyzenTunerz Smoke Test (Safe Mock Mode) ===");
     println!("CPU Brand      : {}", real_hw.brand_name);
-    println!("CPU Family     : {} (0x{:X} Model {} Step {})", real_hw.family.display_name(), real_hw.raw_family, real_hw.raw_model, real_hw.stepping);
-    println!("Cores          : {} physical / {} logical", real_hw.physical_cores, real_hw.logical_cores);
-    println!("GPUs           : {} (has_dgpu={})", real_hw.gpus.len(), real_hw.has_dgpu);
+    println!(
+        "CPU Family     : {} (0x{:X} Model {} Step {})",
+        real_hw.family.display_name(),
+        real_hw.raw_family,
+        real_hw.raw_model,
+        real_hw.stepping
+    );
+    println!(
+        "Cores          : {} physical / {} logical",
+        real_hw.physical_cores, real_hw.logical_cores
+    );
+    println!(
+        "GPUs           : {} (has_dgpu={})",
+        real_hw.gpus.len(),
+        real_hw.has_dgpu
+    );
     println!("Elevated       : {}", real_sec.is_elevated);
-    println!("VBS / HVCI     : vbs={} hvci={}", real_sec.vbs_status, real_sec.hvci_enabled);
-    println!("PawnIO         : installed={} running={}", real_sec.pawnio_installed, real_sec.pawnio_service_running);
+    println!(
+        "VBS / HVCI     : vbs={} hvci={}",
+        real_sec.vbs_status, real_sec.hvci_enabled
+    );
+    println!(
+        "PawnIO         : installed={} running={}",
+        real_sec.pawnio_installed, real_sec.pawnio_service_running
+    );
     println!("libryzenadj    : {:?}", real_sec.ryzenadj_dll_found);
     if let Ok(p) = &real_power {
         println!(
@@ -1694,8 +1748,14 @@ pub fn run_smoke_test() -> Result<(), CoreError> {
     let mut app = CoreApp::new(true, Some(&smoke_cfg))?;
 
     // 1. Apply Gaming profile over mock backend
-    let report = app.apply_profile_internal("gaming", false).map_err(CoreError::Message)?;
-    println!("Mock Apply     : profile='gaming' entries={} rejections={}", report.entries.len(), report.firmware_rejections.len());
+    let report = app
+        .apply_profile_internal("gaming", false)
+        .map_err(CoreError::Message)?;
+    println!(
+        "Mock Apply     : profile='gaming' entries={} rejections={}",
+        report.entries.len(),
+        report.firmware_rejections.len()
+    );
 
     // 2. Verify CO consent block
     let co_try = TuningParams {
@@ -1721,7 +1781,12 @@ pub fn run_smoke_test() -> Result<(), CoreError> {
 
     let client_pipe = pipe.clone();
     let client_thread = thread::spawn(move || -> Result<IpcResponse, std::io::Error> {
-        send_ipc_request(&client_pipe, &IpcRequest::GetStatus { include_telemetry: true })
+        send_ipc_request(
+            &client_pipe,
+            &IpcRequest::GetStatus {
+                include_telemetry: true,
+            },
+        )
     });
 
     if let Ok(env) = ipc_rx.recv_timeout(Duration::from_secs(3)) {
@@ -1739,7 +1804,11 @@ pub fn run_smoke_test() -> Result<(), CoreError> {
 
     // 4. Verify OEM restore
     let oem_report = app.restore_oem_internal().map_err(CoreError::Message)?;
-    println!("OEM Restore    : entries={} status_ok={}", oem_report.entries.len(), oem_report.firmware_rejections.is_empty());
+    println!(
+        "OEM Restore    : entries={} status_ok={}",
+        oem_report.entries.len(),
+        oem_report.firmware_rejections.is_empty()
+    );
 
     let _ = std::fs::remove_file(&smoke_cfg);
     println!("Smoke test completed cleanly (zero hardware mutations performed).");
@@ -1812,7 +1881,10 @@ pub fn run_from_args() -> Result<(), CoreError> {
         return run_smoke_test();
     }
     if is_status {
-        let pipe = explicit_pipe.as_deref().unwrap_or(if is_mock { MOCK_PIPE_NAME } else { PIPE_NAME });
+        let pipe =
+            explicit_pipe
+                .as_deref()
+                .unwrap_or(if is_mock { MOCK_PIPE_NAME } else { PIPE_NAME });
         let resp = send_ipc_request(
             pipe,
             &IpcRequest::GetStatus {

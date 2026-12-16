@@ -1,7 +1,6 @@
 use ryzentunerz_common::{
-    AdaptiveConfig, AppRule, ApplyParamStatus, BackendKind, BackendStatus,
-    IpcRequest, IpcResponse, RyzenFamily, SecurityStatus, TuningParams, WindowsPowerConfig,
-    WindowsPowerMode,
+    AdaptiveConfig, AppRule, ApplyParamStatus, BackendKind, BackendStatus, IpcRequest, IpcResponse,
+    RyzenFamily, SecurityStatus, TuningParams, WindowsPowerConfig, WindowsPowerMode,
 };
 use ryzentunerz_core::{
     backend::{
@@ -170,15 +169,17 @@ fn integration_hardware_capabilities_and_host_cpuid_safe_read() {
 #[test]
 fn integration_profiles_oem_relative_crud_and_toml_roundtrip() {
     let dir = TempConfigDir::new("profiles");
-    let low_tdp_mock = Arc::new(Mutex::new(MockHardwareBackend::with_oem_limits(TuningParams {
-        stapm_limit_mw: Some(15_000),
-        slow_limit_mw: Some(18_000),
-        fast_limit_mw: Some(25_000),
-        tctl_temp_c: Some(90),
-        stapm_time_s: Some(275),
-        slow_time_s: Some(5),
-        ..Default::default()
-    })));
+    let low_tdp_mock = Arc::new(Mutex::new(MockHardwareBackend::with_oem_limits(
+        TuningParams {
+            stapm_limit_mw: Some(15_000),
+            slow_limit_mw: Some(18_000),
+            fast_limit_mw: Some(25_000),
+            tctl_temp_c: Some(90),
+            stapm_time_s: Some(275),
+            slow_time_s: Some(5),
+            ..Default::default()
+        },
+    )));
     let pw = Arc::new(Mutex::new(MockPowerProvider::default()));
     let mut app = make_test_app(dir.config_file(), low_tdp_mock, pw);
 
@@ -249,7 +250,11 @@ fn integration_sleep_resume_detects_reset_and_reapplies() {
         .tuning
         .stapm_limit_mw;
     assert_eq!(
-        hw.lock().unwrap().read_current_limits().unwrap().stapm_limit_mw,
+        hw.lock()
+            .unwrap()
+            .read_current_limits()
+            .unwrap()
+            .stapm_limit_mw,
         eco_stapm
     );
 
@@ -257,14 +262,22 @@ fn integration_sleep_resume_detects_reset_and_reapplies() {
     app.handle_system_event(SystemEvent::Suspend);
     hw.lock().unwrap().simulate_sleep_reset();
     assert_eq!(
-        hw.lock().unwrap().read_current_limits().unwrap().stapm_limit_mw,
+        hw.lock()
+            .unwrap()
+            .read_current_limits()
+            .unwrap()
+            .stapm_limit_mw,
         Some(45_000)
     );
 
     // Resume triggers detection and re-application of Eco profile
     app.handle_system_event(SystemEvent::Resume);
     assert_eq!(
-        hw.lock().unwrap().read_current_limits().unwrap().stapm_limit_mw,
+        hw.lock()
+            .unwrap()
+            .read_current_limits()
+            .unwrap()
+            .stapm_limit_mw,
         eco_stapm
     );
 }
@@ -362,7 +375,10 @@ fn integration_adaptive_disabled_noop_and_dgpu_acdc_cooldown() {
         .unwrap()
         .stapm_limit_mw
         .unwrap();
-    assert!(after_dgpu < 45_000, "expected dGPU headroom cap < 45W, got {after_dgpu}");
+    assert!(
+        after_dgpu < 45_000,
+        "expected dGPU headroom cap < 45W, got {after_dgpu}"
+    );
 
     // Within cooldown window -> no adjustment
     assert!(!app.run_adaptive_step(22_000));
@@ -397,10 +413,16 @@ fn integration_consent_gate_firmware_rejection_and_oem_restore() {
             .iter()
             .all(|e| e.status == ApplyParamStatus::SkippedNoConsent)
     );
-    assert!(hw.lock().unwrap().applied_commands().iter().all(|c| !matches!(
-        c,
-        TuningParamCommand::CoAllCoreEncoded(_) | TuningParamCommand::GfxClkMhz(_)
-    )));
+    assert!(
+        hw.lock()
+            .unwrap()
+            .applied_commands()
+            .iter()
+            .all(|c| !matches!(
+                c,
+                TuningParamCommand::CoAllCoreEncoded(_) | TuningParamCommand::GfxClkMhz(_)
+            ))
+    );
 
     // Grant CO consent, simulate firmware rejecting CO -> error is surfaced honestly
     hw.lock().unwrap().reject_coall = true;
@@ -417,7 +439,10 @@ fn integration_consent_gate_firmware_rejection_and_oem_restore() {
     });
     let report = app.status_snapshot().requested_vs_actual.unwrap();
     assert!(!report.firmware_rejections.is_empty());
-    assert_eq!(report.entries[0].status, ApplyParamStatus::RejectedByFirmware);
+    assert_eq!(
+        report.entries[0].status,
+        ApplyParamStatus::RejectedByFirmware
+    );
 
     // Restore OEM resets CO=0 (clear reject_coall first so reset succeeds) and restores 45W OEM
     hw.lock().unwrap().reject_coall = false;
@@ -428,7 +453,11 @@ fn integration_consent_gate_firmware_rejection_and_oem_restore() {
     assert!(matches!(restore, IpcResponse::Status(_)));
     assert_eq!(app.effective_profile_id(), "oem_default");
     assert_eq!(
-        hw.lock().unwrap().read_current_limits().unwrap().stapm_limit_mw,
+        hw.lock()
+            .unwrap()
+            .read_current_limits()
+            .unwrap()
+            .stapm_limit_mw,
         Some(45_000)
     );
 }
@@ -545,7 +574,11 @@ fn integration_named_pipe_ipc_roundtrip() {
     let app_final = server_thread.join().expect("server worker joined");
     assert_eq!(app_final.effective_profile_id(), "oem_default");
     assert_eq!(
-        hw.lock().unwrap().read_current_limits().unwrap().stapm_limit_mw,
+        hw.lock()
+            .unwrap()
+            .read_current_limits()
+            .unwrap()
+            .stapm_limit_mw,
         Some(45_000)
     );
 }
@@ -558,7 +591,12 @@ fn integration_oem_restore_preserves_separate_ac_and_dc_settings() {
     let hw = Arc::new(Mutex::new(MockHardwareBackend::default()));
     let mut pw_inner = MockPowerProvider::default();
     pw_inner
-        .set_processor_settings(true, Some(ProcessorBoostMode::Aggressive), Some(10), Some(100))
+        .set_processor_settings(
+            true,
+            Some(ProcessorBoostMode::Aggressive),
+            Some(10),
+            Some(100),
+        )
         .unwrap();
     pw_inner
         .set_processor_settings(false, Some(ProcessorBoostMode::Disabled), Some(5), Some(75))
@@ -610,19 +648,31 @@ fn integration_adhoc_resume_reapplies_adhoc_after_sleep_reset() {
         windows_power: WindowsPowerConfig::default(),
     });
     assert_eq!(
-        hw.lock().unwrap().read_current_limits().unwrap().stapm_limit_mw,
+        hw.lock()
+            .unwrap()
+            .read_current_limits()
+            .unwrap()
+            .stapm_limit_mw,
         Some(27_000)
     );
 
     hw.lock().unwrap().simulate_sleep_reset();
     assert_eq!(
-        hw.lock().unwrap().read_current_limits().unwrap().stapm_limit_mw,
+        hw.lock()
+            .unwrap()
+            .read_current_limits()
+            .unwrap()
+            .stapm_limit_mw,
         Some(45_000)
     );
 
     app.handle_system_event(SystemEvent::Resume);
     assert_eq!(
-        hw.lock().unwrap().read_current_limits().unwrap().stapm_limit_mw,
+        hw.lock()
+            .unwrap()
+            .read_current_limits()
+            .unwrap()
+            .stapm_limit_mw,
         Some(27_000)
     );
 }

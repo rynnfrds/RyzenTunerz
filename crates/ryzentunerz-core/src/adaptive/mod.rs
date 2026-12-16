@@ -211,16 +211,13 @@ impl AdaptiveEngine {
         baseline_stapm_mw: u32,
         now_ms: u64,
     ) -> Option<AdaptiveAdjustment> {
-        let decision = self.propose(
-            cfg,
-            telemetry,
-            power,
-            hw,
-            baseline_stapm_mw,
-            None,
+        let decision = self.propose(cfg, telemetry, power, hw, baseline_stapm_mw, None, now_ms)?;
+        self.record_outcome(
             now_ms,
-        )?;
-        self.record_outcome(now_ms, Some(decision.target_stapm_mw), decision.clone(), true);
+            Some(decision.target_stapm_mw),
+            decision.clone(),
+            true,
+        );
         Some(decision)
     }
 }
@@ -414,6 +411,9 @@ mod tests {
             )
             .unwrap();
         engine.record_outcome(12_000, Some(20_000), p2, true);
-        assert_eq!(engine.recent_decisions.back().unwrap().target_stapm_mw, 20_000);
+        assert_eq!(
+            engine.recent_decisions.back().unwrap().target_stapm_mw,
+            20_000
+        );
     }
 }

@@ -21,21 +21,34 @@ impl Workspace {
         let mut config = s.config.clone();
         panel(ui, "Appearance & startup", |ui| {
             ui.horizontal(|ui| {
-                ui.label("Theme");
+                label_with_tip(
+                    ui,
+                    "Theme",
+                    "Switches the UI between Dark and Light high-contrast editorial grayscale themes.",
+                );
                 ui.selectable_value(&mut config.theme, ThemeMode::Dark, "Dark");
                 ui.selectable_value(&mut config.theme, ThemeMode::Light, "Light");
             });
-            ui.checkbox(
+            checkbox_with_tip(
+                ui,
                 &mut config.start_with_windows,
                 "Start with Windows (Task Scheduler)",
+                "Registers or removes a Windows Task Scheduler logon entry so the background core launches automatically.",
+                true,
             );
-            ui.checkbox(
+            checkbox_with_tip(
+                ui,
                 &mut config.apply_profile_on_startup,
                 "Apply active profile on startup",
+                "Automatically applies your selected active profile right after the background core starts.",
+                true,
             );
-            ui.checkbox(
+            checkbox_with_tip(
+                ui,
                 &mut config.reapply_on_resume,
                 "Reapply profile after sleep / resume",
+                "Detects when Windows sleep or hibernate resets firmware limits and restores your effective tuning settings.",
+                true,
             );
             if config != s.config {
                 self.queue(update(&config));
@@ -49,14 +62,22 @@ impl Workspace {
             ];
             let mut paths = self.paths.take().unwrap_or_else(|| current.clone());
             egui::Grid::new("binary paths").show(ui, |ui| {
-                for (i, (label, kind)) in [
-                    ("libryzenadj.dll", Dialog::Library),
-                    ("ryzenadj.exe", Dialog::Executable),
+                for (i, (label, help, kind)) in [
+                    (
+                        "libryzenadj.dll",
+                        "Preferred low-overhead native DLL backend. Leave empty to auto-detect in app folder or libs\\ subfolders. While elevated, paths must stay inside the app directory.",
+                        Dialog::Library,
+                    ),
+                    (
+                        "ryzenadj.exe",
+                        "Fallback CLI executable used if native DLL loading fails. Must reside inside the app directory or libs\\ while elevated.",
+                        Dialog::Executable,
+                    ),
                 ]
                 .into_iter()
                 .enumerate()
                 {
-                    ui.label(label);
+                    label_with_tip(ui, label, help);
                     ui.add(
                         egui::TextEdit::singleline(&mut paths[i])
                             .desired_width(380.0)
@@ -88,10 +109,16 @@ impl Workspace {
                 egui::Grid::new("security")
                     .spacing([20.0, 8.0])
                     .show(ui, |ui| {
-                        field(ui, "Core elevated", yes(sec.is_elevated));
-                        field(
+                        field_with_tip(
+                            ui,
+                            "Core elevated",
+                            "Whether the core service runs as Administrator (required for SMU hardware access).",
+                            yes(sec.is_elevated),
+                        );
+                        field_with_tip(
                             ui,
                             "VBS",
+                            "Virtualization-Based Security status reported by Windows WMI/DeviceGuard.",
                             match sec.vbs_status {
                                 0 => "Off",
                                 1 => "Enabled, not running",
@@ -99,9 +126,24 @@ impl Workspace {
                                 _ => "Unavailable",
                             },
                         );
-                        field(ui, "HVCI enabled", yes(sec.hvci_enabled));
-                        field(ui, "PawnIO installed", yes(sec.pawnio_installed));
-                        field(ui, "PawnIO running", yes(sec.pawnio_service_running));
+                        field_with_tip(
+                            ui,
+                            "HVCI enabled",
+                            "Windows Memory Integrity (HVCI). Blocks legacy unsigned drivers such as WinRing0.",
+                            yes(sec.hvci_enabled),
+                        );
+                        field_with_tip(
+                            ui,
+                            "PawnIO installed",
+                            "Whether PawnIOLib.dll is installed under Program Files\\PawnIO.",
+                            yes(sec.pawnio_installed),
+                        );
+                        field_with_tip(
+                            ui,
+                            "PawnIO running",
+                            "Whether the PawnIO kernel service is currently active in Windows.",
+                            yes(sec.pawnio_service_running),
+                        );
                         for (name, path) in [
                             ("PawnIO library", &sec.pawnio_lib_path),
                             ("RyzenAdj DLL", &sec.ryzenadj_dll_found),
@@ -162,9 +204,10 @@ impl Workspace {
                     .spacing([20.0, 8.0])
                     .show(ui, |ui| {
                         field(ui, "Processor", &snapshot.cpu_brand);
-                        field(
+                        field_with_tip(
                             ui,
                             "Source",
+                            "Indicates whether baseline limits came directly from live hardware PM table readout or safe processor family defaults.",
                             if s.is_mock {
                                 "Mock Mode"
                             } else {
@@ -176,7 +219,12 @@ impl Workspace {
                                 }
                             },
                         );
-                        field(ui, "Verified", yes(snapshot.verified));
+                        field_with_tip(
+                            ui,
+                            "Verified",
+                            "True when the saved OEM baseline limits were confirmed from hardware readback.",
+                            yes(snapshot.verified),
+                        );
                         field(
                             ui,
                             "Captured (Unix seconds)",

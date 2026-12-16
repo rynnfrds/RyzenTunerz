@@ -122,3 +122,45 @@ fn tab_reaches_sidebar_and_enter_navigates() {
     let _ = frame(&ctx, &mut screen, &snapshot, Some(egui::Key::Enter));
     assert!(screen.page == Page::Tuning);
 }
+
+#[test]
+fn overview_labels_virtual_integrated_and_discrete_gpus_distinctly() {
+    let ctx = egui::Context::default();
+    let mut snapshot = demo();
+    snapshot.hardware.gpus = vec![
+        GpuAdapterInfo {
+            name: "AMD Radeon(TM) Graphics".into(),
+            vendor: GpuVendor::Amd,
+            is_discrete: false,
+            driver_version: None,
+        },
+        GpuAdapterInfo {
+            name: "MuMuPlayer Virtual Display Adapter".into(),
+            vendor: GpuVendor::Virtual,
+            is_discrete: false,
+            driver_version: None,
+        },
+        GpuAdapterInfo {
+            name: "NVIDIA GeForce RTX 3060 Laptop GPU".into(),
+            vendor: GpuVendor::Nvidia,
+            is_discrete: true,
+            driver_version: None,
+        },
+    ];
+    let mut screen = Workspace {
+        page: Page::Overview,
+        ..Default::default()
+    };
+    let output = frame(&ctx, &mut screen, &snapshot, None);
+    let texts: Vec<String> = output
+        .shapes
+        .into_iter()
+        .filter_map(|s| match s.shape {
+            egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+            _ => None,
+        })
+        .collect();
+    assert!(texts.iter().any(|t| t == "Integrated GPU"));
+    assert!(texts.iter().any(|t| t == "Virtual GPU"));
+    assert!(texts.iter().any(|t| t == "Discrete GPU"));
+}

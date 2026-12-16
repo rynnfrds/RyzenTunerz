@@ -144,8 +144,74 @@ pub fn numeric(value: Option<f64>, unit: &str) -> String {
     }
 }
 
+pub fn info_tip(ui: &mut Ui, help: &str) {
+    let (rect, resp) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+    let hot = resp.hovered() || resp.contains_pointer();
+    let c = colors(ui);
+    let fg = if hot { c.ink } else { c.muted };
+    let center = rect.center();
+    let painter = ui.painter();
+    if hot {
+        painter.circle_filled(center, 6.5, c.selected);
+    }
+    painter.circle_stroke(center, 6.5, Stroke::new(1.0, fg));
+    painter.circle_filled(pos2(center.x, center.y - 2.6), 1.0, fg);
+    painter.line_segment(
+        [
+            pos2(center.x, center.y - 0.5),
+            pos2(center.x, center.y + 3.4),
+        ],
+        Stroke::new(1.4, fg),
+    );
+    let tip = |ui: &mut Ui| {
+        ui.set_max_width(300.0);
+        ui.label(help);
+    };
+    resp.on_hover_cursor(CursorIcon::Help)
+        .on_hover_ui(tip)
+        .on_disabled_hover_ui(tip);
+}
+
+pub fn label_with_tip(ui: &mut Ui, text: &str, help: &str) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        ui.label(text);
+        info_tip(ui, help);
+    });
+}
+
+pub fn weak_with_tip(ui: &mut Ui, text: &str, help: &str) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        ui.weak(text);
+        info_tip(ui, help);
+    });
+}
+
+pub fn checkbox_with_tip(
+    ui: &mut Ui,
+    checked: &mut bool,
+    text: &str,
+    help: &str,
+    enabled: bool,
+) -> Response {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        let resp = ui.add_enabled(enabled, Checkbox::new(checked, text));
+        info_tip(ui, help);
+        resp
+    })
+    .inner
+}
+
 pub fn field(ui: &mut Ui, label: &str, value: impl Into<WidgetText>) {
     ui.weak(label);
+    ui.label(value);
+    ui.end_row();
+}
+
+pub fn field_with_tip(ui: &mut Ui, label: &str, help: &str, value: impl Into<WidgetText>) {
+    weak_with_tip(ui, label, help);
     ui.label(value);
     ui.end_row();
 }

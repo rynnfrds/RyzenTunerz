@@ -5,8 +5,8 @@
 
 **Resolution:**
 1. Download the official Windows x64 `libryzenadj` release from [FlyGoat/RyzenAdj](https://github.com/FlyGoat/RyzenAdj/releases).
-2. Place `libryzenadj.dll` alongside `ryzentunerz.exe` or inside the `libs\` subfolder.
-3. Alternatively, open **Settings -> Backend Paths** in RyzenTunerz UI and select the DLL file.
+2. Place `libryzenadj.dll` alongside `ryzentunerz.exe`, directly inside `libs\`, or in an immediate subfolder such as `libs\ryzenadj\` (auto-discovered on startup). Keep sibling dependencies (`WinRing0x64.dll`, `WinRing0x64.sys`, `inpoutx64.dll`) in the same folder.
+3. Alternatively, open **Settings -> RyzenAdj paths** in RyzenTunerz UI and select the DLL file.
 
 ---
 
@@ -70,3 +70,14 @@ Or query an isolated `--mock` instance:
 ```powershell
 .\ryzentunerz.exe --mock --status
 ```
+
+---
+
+## 9. RyzenAdj `0xc0000005` Exit Crash or `LoadLibraryExW failed`
+**Causes:**
+1. **`0xc0000005` on CLI apply (`FlyGoat/RyzenAdj` #370 / #386):** Upstream `ryzenadj.exe` v0.17-v0.19 dereferences uninitialized PM table pointers in `free_os_access_obj()` if run with tuning flags without `-i`.
+2. **`LoadLibraryExW failed` for `libryzenadj.dll`:** When `libryzenadj.dll` lives in a subfolder (e.g. `libs\ryzenadj\`), plain `LoadLibraryExW(..., 0)` does not search the DLL's own folder for sibling `WinRing0x64.dll` / `inpoutx64.dll`.
+
+**How RyzenTunerz prevents both:**
+- The native DLL loader strips local `\\?\` prefixes, loads `libryzenadj.dll` with `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS` plus a scoped `SetDllDirectoryW` guard during `init_table()`, and skips `cleanup_ryzenadj()` if `init_table()` failed.
+- The CLI fallback passes `-i` alongside every tuning setter flag and sets `.current_dir` to the `ryzenadj.exe` folder so sibling DLLs resolve and PM table pointers are initialized before cleanup.

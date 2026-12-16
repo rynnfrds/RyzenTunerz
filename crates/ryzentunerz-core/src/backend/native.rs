@@ -17,16 +17,73 @@ macro_rules! api {
             _library: Library,
         }
         impl Api {
-            fn load(path: &str) -> Result<Self, BackendError> {
+            fn load(load_path: &std::path::Path) -> Result<Self, BackendError> {
                 // SAFETY: the configured library must be a trusted RyzenAdj v0.19.0
                 // build. Copied pointers stay private and never outlive the DLL.
                 unsafe {
-                    let library = Library::new(std::fs::canonicalize(path)?)?;
+                    #[cfg(windows)]
+                    let library = {
+                        use libloading::os::windows::{
+                            LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+                            Library as WinLibrary,
+                        };
+                        let win_lib = WinLibrary::load_with_flags(
+                            load_path,
+                            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+                        )?;
+                        Library::from(win_lib)
+                    };
+                    #[cfg(not(windows))]
+                    let library = Library::new(load_path)?;
                     Ok(Self {
                         $($name: *library.get::<$ty>(stringify!($name))?,)+
                         _library: library,
                     })
                 }
+            }
+        }
+    }
+}
+
+fn strip_verbatim_prefix(path: &std::path::Path) -> std::path::PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\")
+        && !rest.starts_with(r"UNC\")
+    {
+        return std::path::PathBuf::from(rest);
+    }
+    path.to_path_buf()
+}
+
+#[cfg(windows)]
+struct DllSearchDirGuard(bool);
+
+#[cfg(windows)]
+impl DllSearchDirGuard {
+    fn enter(dir: Option<&std::path::Path>) -> Self {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::System::LibraryLoader::SetDllDirectoryW;
+        let Some(dir) = dir else {
+            return Self(false);
+        };
+        let wide: Vec<u16> = dir
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: null-terminated UTF-16 directory path; restored on Drop.
+        let ok = unsafe { SetDllDirectoryW(wide.as_ptr()) != 0 };
+        Self(ok)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for DllSearchDirGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: NULL restores the default Windows DLL search order.
+            unsafe {
+                windows_sys::Win32::System::LibraryLoader::SetDllDirectoryW(std::ptr::null());
             }
         }
     }
@@ -85,6 +142,7 @@ pub struct LibRyzenAdjBackend {
     family: RyzenFamily,
     bios: Option<i32>,
     cores: u32,
+    table_initialized: bool,
     status: BackendStatus,
     cache: Option<BackendTelemetryReadout>,
 }
@@ -97,16 +155,22 @@ unsafe impl Sync for LibRyzenAdjBackend {}
 
 impl Drop for LibRyzenAdjBackend {
     fn drop(&mut self) {
-        // SAFETY: constructed only with a non-null handle. Api still owns the DLL.
-        unsafe {
-            (self.api.cleanup_ryzenadj)(self.handle);
+        if self.table_initialized {
+            // SAFETY: non-null handle with initialized PM table; avoids upstream RyzenAdj
+            // free_os_access_obj() NULL dereference when init_table() did not succeed.
+            unsafe {
+                (self.api.cleanup_ryzenadj)(self.handle);
+            }
         }
     }
 }
 
 impl LibRyzenAdjBackend {
     pub fn new(path: &str, physical_cores: u32) -> Result<Self, BackendError> {
-        let api = Api::load(path)?;
+        let load_path = strip_verbatim_prefix(&std::fs::canonicalize(path)?);
+        #[cfg(windows)]
+        let _dll_dir_guard = DllSearchDirGuard::enter(load_path.parent());
+        let api = Api::load(&load_path)?;
         let handle = unsafe { (api.init_ryzenadj)() };
         if handle.is_null() {
             return Err(BackendError::NotInitialized);
@@ -117,6 +181,7 @@ impl LibRyzenAdjBackend {
             cores: physical_cores.min(16),
             family: RyzenFamily::Unsupported,
             bios: None,
+            table_initialized: false,
             status: BackendStatus {
                 kind: BackendKind::LibRyzenAdj,
                 available: true,
@@ -124,7 +189,7 @@ impl LibRyzenAdjBackend {
             },
             cache: None,
         };
-        // SAFETY: on any error Drop releases the initialized context.
+        // SAFETY: on any error after init_table succeeds, Drop releases the initialized context.
         unsafe {
             backend.family = RyzenFamily::from_ryzenadj_id((backend.api.get_cpu_family)(handle));
             if !backend.family.is_ryzen_mobile_supported() {
@@ -133,6 +198,7 @@ impl LibRyzenAdjBackend {
             let bios = (backend.api.get_bios_if_ver)(handle);
             backend.bios = (bios >= 0).then_some(bios);
             check((backend.api.init_table)(handle))?;
+            backend.table_initialized = true;
             backend.status.table_version = Some((backend.api.get_table_ver)(handle));
         }
         backend.refresh_table()?;
@@ -245,5 +311,13 @@ mod tests {
         assert!(matches!(check(-4), Err(BackendError::SmuRejected)));
         assert!(matches!(check(-5), Err(BackendError::MemoryAccess)));
         assert!(matches!(check(1), Err(BackendError::UnexpectedCode(1))));
+        assert_eq!(
+            strip_verbatim_prefix(std::path::Path::new(r"\\?\D:\libs\libryzenadj.dll")),
+            std::path::PathBuf::from(r"D:\libs\libryzenadj.dll")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(std::path::Path::new(r"\\?\UNC\host\share\libryzenadj.dll")),
+            std::path::PathBuf::from(r"\\?\UNC\host\share\libryzenadj.dll")
+        );
     }
 }

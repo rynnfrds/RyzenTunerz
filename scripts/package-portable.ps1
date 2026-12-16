@@ -5,7 +5,8 @@
 [CmdletBinding()]
 param(
     [string]$OutputDir = "",
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    [switch]$CleanLibs
 )
 
 $ErrorActionPreference = "Stop"
@@ -18,9 +19,13 @@ Push-Location $RepoRoot
 try {
     if (-not $SkipBuild) {
         Write-Host "Building release workspace..."
-        $proc = Start-Process -FilePath "cargo" -ArgumentList @("build", "--release", "--workspace") -NoNewWindow -PassThru -Wait
-        if ($proc.ExitCode -ne 0) {
-            throw "cargo build --release --workspace failed with exit code $($proc.ExitCode)"
+        $prevPref = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        & cargo build --release --workspace
+        $exitCode = $LASTEXITCODE
+        $ErrorActionPreference = $prevPref
+        if ($exitCode -ne 0) {
+            throw "cargo build --release --workspace failed with exit code $exitCode"
         }
     }
 
@@ -31,11 +36,12 @@ try {
     if (-not (Test-Path $CoreExe)) { throw "Missing release binary: $CoreExe" }
     if (-not (Test-Path $UiExe)) { throw "Missing release binary: $UiExe" }
 
-    if (Test-Path $OutputDir) {
-        Remove-Item -Path $OutputDir -Recurse -Force
-    }
+    $LibsDir = Join-Path $OutputDir "libs"
     New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
-    New-Item -ItemType Directory -Path (Join-Path $OutputDir "libs") -Force | Out-Null
+    if ($CleanLibs -and (Test-Path $LibsDir)) {
+        Remove-Item -Path $LibsDir -Recurse -Force
+    }
+    New-Item -ItemType Directory -Path $LibsDir -Force | Out-Null
 
     Copy-Item -Path $CoreExe -Destination (Join-Path $OutputDir "ryzentunerz.exe") -Force
     Copy-Item -Path $UiExe -Destination (Join-Path $OutputDir "ryzentunerz-ui.exe") -Force
@@ -48,14 +54,18 @@ try {
     }
 
     $DocsSrc = Join-Path $RepoRoot "docs"
+    $DocsDest = Join-Path $OutputDir "docs"
+    if (Test-Path $DocsDest) {
+        Remove-Item -Path $DocsDest -Recurse -Force
+    }
     if (Test-Path $DocsSrc) {
-        Copy-Item -Path $DocsSrc -Destination (Join-Path $OutputDir "docs") -Recurse -Force
+        Copy-Item -Path $DocsSrc -Destination $DocsDest -Recurse -Force
     }
 
     Write-Host ""
     Write-Host "Portable package created at: $OutputDir"
     Get-ChildItem -Path $OutputDir -File | Select-Object Name, @{Name="SizeKB";Expression={[math]::Round($_.Length / 1KB, 1)}} | Format-Table -AutoSize
-    Write-Host "Note: Place compatible libryzenadj.dll (LGPL-3.0) inside '$OutputDir\libs\' or next to ryzentunerz.exe for SMU tuning."
+    Write-Host "Note: Place compatible libryzenadj.dll (LGPL-3.0) inside '$LibsDir' (or a subfolder under 'libs\') or next to ryzentunerz.exe for SMU tuning."
 }
 finally {
     Pop-Location

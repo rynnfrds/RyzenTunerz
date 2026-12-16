@@ -448,15 +448,7 @@ fn write_all_pipe(handle: HANDLE, bytes: &[u8]) -> io::Result<()> {
         let mut written: u32 = 0;
         let chunk = &bytes[offset..];
         let to_write = chunk.len().min(u32::MAX as usize) as u32;
-        let ok = unsafe {
-            WriteFile(
-                handle,
-                chunk.as_ptr(),
-                to_write,
-                &mut written,
-                null_mut(),
-            )
-        };
+        let ok = unsafe { WriteFile(handle, chunk.as_ptr(), to_write, &mut written, null_mut()) };
         if ok == 0 {
             return Err(io::Error::last_os_error());
         }
@@ -508,7 +500,10 @@ fn read_line_from_pipe(
             return Ok(None);
         }
         if Instant::now() >= deadline {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "IPC read timed out"));
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "IPC read timed out",
+            ));
         }
 
         let mut available: u32 = 0;
@@ -550,15 +545,7 @@ fn read_line_from_pipe(
         let to_read = (available as usize).min(8192).min(remaining_budget) as u32;
         let mut chunk = vec![0u8; to_read as usize];
         let mut read: u32 = 0;
-        let ok = unsafe {
-            ReadFile(
-                handle,
-                chunk.as_mut_ptr(),
-                to_read,
-                &mut read,
-                null_mut(),
-            )
-        };
+        let ok = unsafe { ReadFile(handle, chunk.as_mut_ptr(), to_read, &mut read, null_mut()) };
         if ok == 0 {
             let err = unsafe { GetLastError() };
             if err == ERROR_BROKEN_PIPE {
@@ -603,7 +590,10 @@ pub fn send_ipc_request(pipe_name: &str, req: &IpcRequest) -> io::Result<IpcResp
         WaitNamedPipeW(wide.as_ptr(), 2_000);
     }
     if Instant::now() >= deadline {
-        return Err(io::Error::new(io::ErrorKind::TimedOut, "IPC connect timed out"));
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "IPC connect timed out",
+        ));
     }
 
     let handle = unsafe {

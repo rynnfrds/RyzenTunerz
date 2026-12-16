@@ -25,6 +25,23 @@ fn argument(cmd: TuningParamCommand) -> String {
     }
 }
 
+fn strip_verbatim_prefix(path: &std::path::Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\")
+        && !rest.starts_with(r"UNC\")
+    {
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
+}
+
+// Pass `-i` alongside every tuning flag so RyzenAdj initializes its PM table
+// mapping before `cleanup_ryzenadj()`, avoiding v0.17-v0.19's `0xc0000005`
+// null-dereference exit crash (`FlyGoat/RyzenAdj` #370 / #386).
+fn apply_args(cmd: TuningParamCommand) -> [String; 2] {
+    ["-i".into(), argument(cmd)]
+}
+
 fn cli_error(output: &str) -> BackendError {
     let msg = output.to_ascii_lowercase();
     if msg.contains("rejected by smu") {
@@ -96,7 +113,7 @@ fn parse_info(text: &str) -> Result<Info, BackendError> {
 impl RyzenAdjCliBackend {
     pub fn new(path: &str, family: RyzenFamily) -> Result<Self, BackendError> {
         let mut cli = Self {
-            path: std::fs::canonicalize(path)?,
+            path: strip_verbatim_prefix(&std::fs::canonicalize(path)?),
             family,
             bios: None,
             cache: None,
@@ -110,14 +127,17 @@ impl RyzenAdjCliBackend {
         Ok(cli)
     }
 
-    fn run(&self, arg: &str) -> Result<String, BackendError> {
+    fn run(&self, args: &[&str]) -> Result<String, BackendError> {
         let mut command = Command::new(&self.path);
+        if let Some(parent) = self.path.parent() {
+            command.current_dir(parent);
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x0800_0000);
         }
-        let out = command.arg(arg).output()?;
+        let out = command.args(args).output()?;
         let stdout = String::from_utf8_lossy(&out.stdout);
         if !out.status.success() {
             return Err(cli_error(&format!(
@@ -145,7 +165,7 @@ impl HardwareBackend for RyzenAdjCliBackend {
     }
     fn refresh_table(&mut self) -> Result<(), BackendError> {
         self.cache = None;
-        let result = self.run("-i").and_then(|text| parse_info(&text));
+        let result = self.run(&["-i"]).and_then(|text| parse_info(&text));
         self.status.pm_table_ready = result.is_ok();
         self.status.last_error = result.as_ref().err().map(ToString::to_string);
         let info = result?;
@@ -159,7 +179,8 @@ impl HardwareBackend for RyzenAdjCliBackend {
     }
     fn apply_param(&mut self, cmd: TuningParamCommand) -> Result<(), BackendError> {
         self.cache = None;
-        let result = self.run(&argument(cmd)).and_then(|s| {
+        let args = apply_args(cmd);
+        let result = self.run(&[&args[0], &args[1]]).and_then(|s| {
             if s.contains("Successfully set ") || s.contains("Successfully enable ") {
                 Ok(())
             } else {
@@ -208,5 +229,25 @@ mod tests {
             cli_error("set_gfx_clk is not supported on this SMU"),
             BackendError::SmuUnsupported
         ));
+        assert_eq!(
+            apply_args(TuningParamCommand::StapmLimitMw(35_000)),
+            ["-i".to_owned(), "--stapm-limit=35000".to_owned()]
+        );
+        assert_eq!(
+            apply_args(TuningParamCommand::PowerSaving),
+            ["-i".to_owned(), "--power-saving".to_owned()]
+        );
+    }
+
+    #[test]
+    fn strips_local_verbatim_prefix_but_keeps_unc() {
+        assert_eq!(
+            strip_verbatim_prefix(std::path::Path::new(r"\\?\D:\foo\ryzenadj.exe")),
+            PathBuf::from(r"D:\foo\ryzenadj.exe")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(std::path::Path::new(r"\\?\UNC\server\share\ryzenadj.exe")),
+            PathBuf::from(r"\\?\UNC\server\share\ryzenadj.exe")
+        );
     }
 }

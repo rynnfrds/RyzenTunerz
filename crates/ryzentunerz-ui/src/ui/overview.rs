@@ -21,21 +21,30 @@ pub fn show(ui: &mut Ui, s: &CoreStatusSnapshot) {
             }
             for gpu in &h.gpus {
                 ui.label(&gpu.name);
-                ui.weak(if gpu.is_discrete {
+                let kind = if gpu.vendor == GpuVendor::Virtual {
+                    "Virtual GPU"
+                } else if gpu.is_discrete {
                     "Discrete GPU"
                 } else {
                     "Integrated GPU"
-                });
+                };
+                ui.weak(kind);
             }
         });
         panel(&mut cols[1], "Profiles & power", |ui| {
             egui::Grid::new("overview power")
                 .spacing([16.0, 8.0])
                 .show(ui, |ui| {
-                    field(ui, "Active profile", profile_name(s, &s.active_profile_id));
-                    field(
+                    field_with_tip(
+                        ui,
+                        "Active profile",
+                        "User-selected base profile before any automatic app rule override.",
+                        profile_name(s, &s.active_profile_id),
+                    );
+                    field_with_tip(
                         ui,
                         "Effective profile",
+                        "Profile currently enforced on the system (may come from an active Application Profile rule).",
                         profile_name(s, &s.effective_profile_id),
                     );
                     let power = match (p.ac_online, p.battery_percent) {
@@ -46,8 +55,18 @@ pub fn show(ui: &mut Ui, s: &CoreStatusSnapshot) {
                         (false, None) => "Battery".into(),
                     };
                     field(ui, "Power source", power);
-                    field(ui, "Windows plan", &p.active_plan_name);
-                    field(ui, "Power mode", p.active_power_mode.display_name());
+                    field_with_tip(
+                        ui,
+                        "Windows plan",
+                        "Active Windows Power Plan GUID/scheme. Power Mode overlays only take effect when set to Balanced.",
+                        &p.active_plan_name,
+                    );
+                    field_with_tip(
+                        ui,
+                        "Power mode",
+                        "Active Windows Power Mode slider overlay controlling scheduler efficiency vs performance bias.",
+                        p.active_power_mode.display_name(),
+                    );
                 });
         });
     });
@@ -56,16 +75,29 @@ pub fn show(ui: &mut Ui, s: &CoreStatusSnapshot) {
         ui.horizontal_wrapped(|ui| {
             ui.label(s.backend.kind.display_name());
             if !s.is_mock {
-                for (text, value) in [
-                    ("Elevated", s.security.is_elevated),
-                    ("PawnIO running", s.security.pawnio_service_running),
-                    ("PM table ready", s.backend.pm_table_ready),
+                for (text, help, value) in [
+                    (
+                        "Elevated",
+                        "Whether the core service runs as Administrator (required for SMU hardware tuning).",
+                        s.security.is_elevated,
+                    ),
+                    (
+                        "PawnIO running",
+                        "Whether the PawnIO kernel service is active on this machine.",
+                        s.security.pawnio_service_running,
+                    ),
+                    (
+                        "PM table ready",
+                        "Whether RyzenAdj can read live SMU power and thermal metrics from the hardware PM table.",
+                        s.backend.pm_table_ready,
+                    ),
                 ] {
                     ui.separator();
                     ui.colored_label(
                         if value { c.ok } else { c.muted },
                         format!("{text}  {}", yes(value)),
                     );
+                    info_tip(ui, help);
                 }
             }
         });
@@ -76,19 +108,59 @@ pub fn show(ui: &mut Ui, s: &CoreStatusSnapshot) {
     panel(ui, "Live readings", |ui| {
         let t = s.telemetry.as_ref();
         let metrics = [
-            ("Tctl", t.and_then(|v| v.tctl_temp_c), "°C"),
-            ("Socket", t.and_then(|v| v.socket_power_w), "W"),
-            ("STAPM", t.and_then(|v| v.stapm_value_w), "W"),
-            ("Core average", t.and_then(|v| v.core_avg_clk_mhz), "MHz"),
-            ("Core peak", t.and_then(|v| v.core_max_clk_mhz), "MHz"),
-            ("iGPU clock", t.and_then(|v| v.igpu_clk_mhz), "MHz"),
-            ("iGPU temperature", t.and_then(|v| v.igpu_temp_c), "°C"),
-            ("CPU usage", t.map(|v| v.cpu_util_percent), "%"),
+            (
+                "Tctl",
+                "CPU die control temperature (Tctl) used by AMD thermal management and throttling.",
+                t.and_then(|v| v.tctl_temp_c),
+                "°C",
+            ),
+            (
+                "Socket",
+                "Total APU/CPU package power draw (PPT) reported by the PM table.",
+                t.and_then(|v| v.socket_power_w),
+                "W",
+            ),
+            (
+                "STAPM",
+                "Current Skin Temperature Aware Power Management (sustained) thermal/power budget usage.",
+                t.and_then(|v| v.stapm_value_w),
+                "W",
+            ),
+            (
+                "Core average",
+                "Mean clock speed across all physical CPU cores.",
+                t.and_then(|v| v.core_avg_clk_mhz),
+                "MHz",
+            ),
+            (
+                "Core peak",
+                "Highest clock frequency currently measured on any single CPU core.",
+                t.and_then(|v| v.core_max_clk_mhz),
+                "MHz",
+            ),
+            (
+                "iGPU clock",
+                "Current integrated Radeon GPU graphics clock speed.",
+                t.and_then(|v| v.igpu_clk_mhz),
+                "MHz",
+            ),
+            (
+                "iGPU temp",
+                "Current integrated GPU thermal sensor reading.",
+                t.and_then(|v| v.igpu_temp_c),
+                "°C",
+            ),
+            (
+                "CPU usage",
+                "System-wide CPU busy percentage measured via Windows GetSystemTimes.",
+                t.map(|v| v.cpu_util_percent),
+                "%",
+            ),
         ];
         for row in metrics.chunks(4) {
             ui.columns(4, |cols| {
-                for (col, (name, value, unit)) in cols.iter_mut().zip(row) {
-                    col.weak(*name);
+                for (col, (name, help, value, unit)) in cols.iter_mut().zip(row) {
+                    weak_with_tip(col, name, help);
                     col.monospace(numeric(value.map(f64::from), unit));
                 }
             });

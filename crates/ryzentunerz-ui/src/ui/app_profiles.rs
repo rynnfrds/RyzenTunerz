@@ -108,10 +108,18 @@ impl Workspace {
         let mut cancel = false;
         panel(ui, "Rule editor", |ui| {
             egui::Grid::new("edit rule").show(ui, |ui| {
-                ui.label("Rule name");
+                label_with_tip(
+                    ui,
+                    "Rule name",
+                    "Display label identifying this application rule in the list and foreground status.",
+                );
                 ui.text_edit_singleline(&mut rule.name);
                 ui.end_row();
-                ui.label("Executable pattern");
+                label_with_tip(
+                    ui,
+                    "Executable pattern",
+                    "Target .exe filename (e.g. game.exe) or full executable path detected from foreground window changes without process injection.",
+                );
                 ui.horizontal(|ui| {
                     ui.add(egui::TextEdit::singleline(&mut rule.exe_pattern).desired_width(320.0));
                     if ui.button("Browse...").clicked()
@@ -129,7 +137,11 @@ impl Workspace {
                     }
                 });
                 ui.end_row();
-                ui.label("Match");
+                label_with_tip(
+                    ui,
+                    "Match",
+                    "Filename matches any binary with that name; Full path matches only the exact file location.",
+                );
                 ui.horizontal(|ui| {
                     if ui
                         .radio_value(&mut rule.match_full_path, false, "Filename")
@@ -145,7 +157,11 @@ impl Workspace {
                     ui.radio_value(&mut rule.match_full_path, true, "Full path");
                 });
                 ui.end_row();
-                ui.label("Target profile");
+                label_with_tip(
+                    ui,
+                    "Target profile",
+                    "Profile applied automatically while this executable is in the foreground. The previous profile is restored afterward.",
+                );
                 egui::ComboBox::from_id_salt("target")
                     .selected_text(profile_name(s, &rule.profile_id))
                     .show_ui(ui, |ui| {
@@ -154,10 +170,18 @@ impl Workspace {
                         }
                     });
                 ui.end_row();
-                ui.label("Priority");
+                label_with_tip(
+                    ui,
+                    "Priority",
+                    "Higher numbers take precedence if more than one rule matches.",
+                );
                 ui.add(egui::DragValue::new(&mut rule.priority));
                 ui.end_row();
-                ui.label("Enabled");
+                label_with_tip(
+                    ui,
+                    "Enabled",
+                    "Whether foreground window monitoring evaluates and activates this rule.",
+                );
                 ui.checkbox(&mut rule.enabled, "Use this rule");
                 ui.end_row();
             });

@@ -217,7 +217,9 @@ pub fn validate_backend_binary_path(
         return Err(format!("{expected_filename} path cannot be empty."));
     }
     if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
-        return Err(format!("Network/UNC paths are not allowed for {expected_filename}."));
+        return Err(format!(
+            "Network/UNC paths are not allowed for {expected_filename}."
+        ));
     }
     let path = PathBuf::from(trimmed);
     let candidate = if path.is_dir() {
@@ -234,12 +236,17 @@ pub fn validate_backend_binary_path(
             "Configured file must be named '{expected_filename}', got '{file_name}'."
         ));
     }
-    let canonical = candidate
-        .canonicalize()
-        .map_err(|_| format!("{expected_filename} was not found at '{}'.", candidate.display()))?;
+    let canonical = candidate.canonicalize().map_err(|_| {
+        format!(
+            "{expected_filename} was not found at '{}'.",
+            candidate.display()
+        )
+    })?;
     let canonical_str = canonical.to_string_lossy();
     if canonical_str.starts_with(r"\\?\UNC\") {
-        return Err(format!("Network/UNC paths are not allowed for {expected_filename}."));
+        return Err(format!(
+            "Network/UNC paths are not allowed for {expected_filename}."
+        ));
     }
     if !canonical.is_file() {
         return Err(format!("{} is not a regular file.", canonical.display()));
@@ -260,6 +267,33 @@ pub fn validate_backend_binary_path(
     Ok(canonical)
 }
 
+fn discover_in_dir(dir: &Path, name: &str) -> Option<String> {
+    let base = dir.canonicalize().ok()?;
+    let libs_dir = dir.join("libs");
+    let mut candidates = vec![dir.join(name), libs_dir.join(name)];
+    if let Ok(entries) = std::fs::read_dir(&libs_dir) {
+        let mut subdirs: Vec<PathBuf> = entries
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|entry| entry.path())
+            .collect();
+        subdirs.sort();
+        for sub in subdirs {
+            candidates.push(sub.join(name));
+        }
+    }
+    candidates.into_iter().find_map(|p| {
+        if !p.is_file() {
+            return None;
+        }
+        let canonical = p.canonicalize().ok()?;
+        let valid = canonical.starts_with(&base)
+            && !canonical.to_string_lossy().starts_with(r"\\?\UNC\")
+            && canonical.is_file();
+        valid.then(|| canonical.to_string_lossy().into_owned())
+    })
+}
+
 fn locate(
     configured: Option<&str>,
     dir: Option<&Path>,
@@ -273,11 +307,7 @@ fn locate(
             Err(err) => warnings.push(err),
         }
     }
-    dir.into_iter()
-        .flat_map(|d| [d.join(name), d.join("libs").join(name)])
-        .find(|p| p.is_file())
-        .and_then(|p| p.canonicalize().ok())
-        .map(|p| p.to_string_lossy().into_owned())
+    dir.and_then(|d| discover_in_dir(d, name))
 }
 
 pub fn detect_security_status(
@@ -409,5 +439,71 @@ mod tests {
         ] {
             assert_eq!(classify_gpu(name, "", ""), (v, d), "{name}");
         }
+    }
+
+    #[test]
+    fn locates_binaries_across_root_libs_and_subfolders() {
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "ryzentunerz-hw-locate-{}-{nanos}",
+            std::process::id()
+        ));
+        let libs = root.join("libs");
+        let sub = libs.join("ryzenadj");
+        std::fs::create_dir_all(&sub).unwrap();
+        let _guard = Cleanup(root.clone());
+
+        let sub_dll = sub.join("libryzenadj.dll");
+        std::fs::write(&sub_dll, b"sub").unwrap();
+        let mut warnings = Vec::new();
+        let found_sub = locate(None, Some(&root), "libryzenadj.dll", true, &mut warnings);
+        assert_eq!(
+            found_sub,
+            Some(
+                sub_dll
+                    .canonicalize()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            )
+        );
+        assert!(warnings.is_empty());
+
+        let libs_dll = libs.join("libryzenadj.dll");
+        std::fs::write(&libs_dll, b"libs").unwrap();
+        let found_libs = locate(None, Some(&root), "libryzenadj.dll", true, &mut warnings);
+        assert_eq!(
+            found_libs,
+            Some(
+                libs_dll
+                    .canonicalize()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            )
+        );
+
+        let root_dll = root.join("libryzenadj.dll");
+        std::fs::write(&root_dll, b"root").unwrap();
+        let found_root = locate(None, Some(&root), "libryzenadj.dll", true, &mut warnings);
+        assert_eq!(
+            found_root,
+            Some(
+                root_dll
+                    .canonicalize()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            )
+        );
     }
 }

@@ -1,10 +1,9 @@
 use crate::backend::{BackendError, HardwareBackend, TuningParamCommand};
 use ryzentunerz_common::{
     ApplyParamStatus, Capabilities, CpuPowerHint, HardwareInfo, MAX_CO_ALL_CORE,
-    MAX_IGPU_CLOCK_MHZ, MAX_TCTL_TEMP_C, MAX_TIME_CONSTANT_S, MIN_CO_ALL_CORE,
-    MIN_IGPU_CLOCK_MHZ, MIN_POWER_LIMIT_MW, MIN_TCTL_TEMP_C, MIN_TIME_CONSTANT_S, OemSnapshot,
-    OemSnapshotSource, ParamReadback, RequestedVsActual, TuningParams, UserConsent,
-    WindowsPowerConfig,
+    MAX_IGPU_CLOCK_MHZ, MAX_TCTL_TEMP_C, MAX_TIME_CONSTANT_S, MIN_CO_ALL_CORE, MIN_IGPU_CLOCK_MHZ,
+    MIN_POWER_LIMIT_MW, MIN_TCTL_TEMP_C, MIN_TIME_CONSTANT_S, OemSnapshot, OemSnapshotSource,
+    ParamReadback, RequestedVsActual, TuningParams, UserConsent, WindowsPowerConfig,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -20,7 +19,9 @@ pub enum SafetyError {
     },
     #[error("Power limits must satisfy STAPM <= slow PPT <= fast PPT")]
     InvalidHierarchy,
-    #[error("Cannot verify STAPM <= slow PPT <= fast PPT because firmware readback is missing a peer limit")]
+    #[error(
+        "Cannot verify STAPM <= slow PPT <= fast PPT because firmware readback is missing a peer limit"
+    )]
     UnverifiedHierarchy,
     #[error("OEM snapshot does not match this CPU")]
     SnapshotMismatch,
