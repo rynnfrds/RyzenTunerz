@@ -131,8 +131,8 @@ fn restore_uses_captured_power_and_tuning() {
             boost_mode: Some(ProcessorBoostMode::Disabled),
             min_state: Some(10),
             max_state: Some(75),
-            max_freq_mhz: None,
-            min_parked_cores_pct: None,
+            max_freq_mhz: Some(2600),
+            min_parked_cores_pct: Some(25),
         },
     );
     assert_ne!(mock.state.power, original);
@@ -140,6 +140,61 @@ fn restore_uses_captured_power_and_tuning() {
     ok(&mut mock, RestoreOemSettings);
     assert_eq!(mock.state.power, original);
     assert_eq!(mock.tuning, tuning);
+}
+
+#[test]
+fn processor_limits_round_trip_through_saved_profile_and_direct_edits() {
+    let mut mock = MockUiBackend::default();
+    mock.state.power.ac_online = false;
+    ok(
+        &mut mock,
+        UpsertProfile {
+            profile: Profile {
+                id: "cpu-limits".into(),
+                name: "CPU limits".into(),
+                windows_power: WindowsPowerConfig {
+                    max_freq_mhz: Some(0),
+                    min_parked_cores_pct: Some(100),
+                    dc_max_freq_mhz: Some(2500),
+                    dc_min_parked_cores_pct: Some(10),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        },
+    );
+    ok(
+        &mut mock,
+        ApplyProfile {
+            profile_id: "cpu-limits".into(),
+        },
+    );
+    ok(
+        &mut mock,
+        SetProcessorPowerSettings {
+            ac: true,
+            boost_mode: None,
+            min_state: None,
+            max_state: None,
+            max_freq_mhz: None,
+            min_parked_cores_pct: Some(50),
+        },
+    );
+    ok(
+        &mut mock,
+        SetProcessorPowerSettings {
+            ac: false,
+            boost_mode: None,
+            min_state: None,
+            max_state: None,
+            max_freq_mhz: Some(3200),
+            min_parked_cores_pct: None,
+        },
+    );
+    assert_eq!(mock.state.power.ac_max_freq_mhz, Some(0));
+    assert_eq!(mock.state.power.ac_min_parked_cores_pct, Some(50));
+    assert_eq!(mock.state.power.dc_max_freq_mhz, Some(3200));
+    assert_eq!(mock.state.power.dc_min_parked_cores_pct, Some(10));
 }
 
 #[test]

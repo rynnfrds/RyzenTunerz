@@ -1,4 +1,5 @@
 use ryzentunerz_common::{
+    MAX_CORE_PARKING_PCT, MAX_CPU_MAX_FREQ_MHZ, MIN_CORE_PARKING_PCT, MIN_CPU_MAX_FREQ_MHZ,
     PowerState, ProcessorBoostMode, WindowsPowerConfig, WindowsPowerMode, WindowsPowerPlanInfo,
 };
 use thiserror::Error;
@@ -19,6 +20,12 @@ pub enum PowerError {
     OverlayUnsupported,
     #[error("Processor states must be in 0..=100, with minimum <= maximum")]
     InvalidRange,
+    #[error(
+        "CPU max frequency must be 0 (unlimited) or {MIN_CPU_MAX_FREQ_MHZ}..={MAX_CPU_MAX_FREQ_MHZ} MHz"
+    )]
+    InvalidMaxFrequency,
+    #[error("Minimum unparked cores must be in {MIN_CORE_PARKING_PCT}..={MAX_CORE_PARKING_PCT}%")]
+    InvalidCoreParking,
     #[error("{0} failed: {1}")]
     Windows(&'static str, std::io::Error),
 }
@@ -31,6 +38,23 @@ fn validate(min: Option<u8>, max: Option<u8>) -> Result<(), PowerError> {
     }
 }
 
+fn validate_processor_limits(
+    max_freq_mhz: Option<u32>,
+    min_parked_cores_pct: Option<u8>,
+) -> Result<(), PowerError> {
+    if max_freq_mhz.is_some_and(|mhz| {
+        mhz != 0 && !(MIN_CPU_MAX_FREQ_MHZ..=MAX_CPU_MAX_FREQ_MHZ).contains(&mhz)
+    }) {
+        return Err(PowerError::InvalidMaxFrequency);
+    }
+    if min_parked_cores_pct
+        .is_some_and(|pct| !(MIN_CORE_PARKING_PCT..=MAX_CORE_PARKING_PCT).contains(&pct))
+    {
+        return Err(PowerError::InvalidCoreParking);
+    }
+    Ok(())
+}
+
 pub trait PowerProvider: Send + Sync {
     fn read_state(&self) -> Result<PowerState, PowerError>;
     fn plan_supports_overlay(&self, guid: &str, _ac_online: bool) -> bool {
@@ -38,12 +62,17 @@ pub trait PowerProvider: Send + Sync {
     }
     fn set_power_mode(&mut self, mode: WindowsPowerMode) -> Result<(), PowerError>;
     fn set_power_plan(&mut self, guid: &str) -> Result<(), PowerError>;
+    /// Updates supplied processor settings on the active plan for AC or DC.
+    /// `None` leaves an index unchanged. A 0 MHz cap is unlimited, and 100%
+    /// minimum unparked cores disables core parking.
     fn set_processor_settings(
         &mut self,
         ac: bool,
         boost_mode: Option<ProcessorBoostMode>,
         min_state: Option<u8>,
         max_state: Option<u8>,
+        max_freq_mhz: Option<u32>,
+        min_parked_cores_pct: Option<u8>,
     ) -> Result<(), PowerError>;
 
     fn apply_windows_config(
@@ -52,6 +81,9 @@ pub trait PowerProvider: Send + Sync {
         ac_online: bool,
     ) -> Result<(), PowerError> {
         validate(cfg.min_processor_state, cfg.max_processor_state)?;
+        validate(cfg.dc_min_processor_state, cfg.dc_max_processor_state)?;
+        validate_processor_limits(cfg.max_freq_mhz, cfg.min_parked_cores_pct)?;
+        validate_processor_limits(cfg.dc_max_freq_mhz, cfg.dc_min_parked_cores_pct)?;
         if let Some(guid) = cfg.power_plan_guid.as_deref() {
             if cfg.power_mode.is_some() && !self.plan_supports_overlay(guid, ac_online) {
                 return Err(PowerError::OverlayUnsupported);
@@ -60,38 +92,38 @@ pub trait PowerProvider: Send + Sync {
         }
         let has_dc_fields = cfg.dc_boost_mode.is_some()
             || cfg.dc_min_processor_state.is_some()
-            || cfg.dc_max_processor_state.is_some();
+            || cfg.dc_max_processor_state.is_some()
+            || cfg.dc_max_freq_mhz.is_some()
+            || cfg.dc_min_parked_cores_pct.is_some();
         let has_ac_fields = cfg.boost_mode.is_some()
             || cfg.min_processor_state.is_some()
-            || cfg.max_processor_state.is_some();
+            || cfg.max_processor_state.is_some()
+            || cfg.max_freq_mhz.is_some()
+            || cfg.min_parked_cores_pct.is_some();
 
         if has_ac_fields || has_dc_fields {
-            validate(cfg.dc_min_processor_state, cfg.dc_max_processor_state)?;
             // Avoid writing indices if the requested overlay cannot be applied.
             if cfg.power_mode.is_some() && !self.read_state()?.overlay_supported_on_active_plan {
                 return Err(PowerError::OverlayUnsupported);
             }
+            if has_ac_fields {
+                self.set_processor_settings(
+                    has_dc_fields || ac_online,
+                    cfg.boost_mode,
+                    cfg.min_processor_state,
+                    cfg.max_processor_state,
+                    cfg.max_freq_mhz,
+                    cfg.min_parked_cores_pct,
+                )?;
+            }
             if has_dc_fields {
-                if has_ac_fields {
-                    self.set_processor_settings(
-                        true,
-                        cfg.boost_mode,
-                        cfg.min_processor_state,
-                        cfg.max_processor_state,
-                    )?;
-                }
                 self.set_processor_settings(
                     false,
                     cfg.dc_boost_mode,
                     cfg.dc_min_processor_state,
                     cfg.dc_max_processor_state,
-                )?;
-            } else {
-                self.set_processor_settings(
-                    ac_online,
-                    cfg.boost_mode,
-                    cfg.min_processor_state,
-                    cfg.max_processor_state,
+                    cfg.dc_max_freq_mhz,
+                    cfg.dc_min_parked_cores_pct,
                 )?;
             }
         }
@@ -214,25 +246,34 @@ impl PowerProvider for MockPowerProvider {
         boost: Option<ProcessorBoostMode>,
         min: Option<u8>,
         max: Option<u8>,
+        max_freq_mhz: Option<u32>,
+        min_parked_cores_pct: Option<u8>,
     ) -> Result<(), PowerError> {
+        validate_processor_limits(max_freq_mhz, min_parked_cores_pct)?;
         let s = &mut self.state;
-        let (b, lo, hi) = if ac {
+        let (b, lo, hi, freq, parking) = if ac {
             (
                 &mut s.ac_boost_mode,
                 &mut s.ac_min_state,
                 &mut s.ac_max_state,
+                &mut s.ac_max_freq_mhz,
+                &mut s.ac_min_parked_cores_pct,
             )
         } else {
             (
                 &mut s.dc_boost_mode,
                 &mut s.dc_min_state,
                 &mut s.dc_max_state,
+                &mut s.dc_max_freq_mhz,
+                &mut s.dc_min_parked_cores_pct,
             )
         };
         validate(min.or(*lo), max.or(*hi))?;
         *b = boost.or(*b);
         *lo = min.or(*lo);
         *hi = max.or(*hi);
+        *freq = max_freq_mhz.or(*freq);
+        *parking = min_parked_cores_pct.or(*parking);
         Ok(())
     }
 }
@@ -272,6 +313,8 @@ mod tests {
             boost_mode: Some(ProcessorBoostMode::Disabled),
             min_processor_state: Some(10),
             max_processor_state: Some(70),
+            max_freq_mhz: Some(2800),
+            min_parked_cores_pct: Some(60),
             power_mode: Some(WindowsPowerMode::BestPowerEfficiency),
             ..Default::default()
         };
@@ -280,12 +323,16 @@ mod tests {
         assert_eq!(state.dc_boost_mode, cfg.boost_mode);
         assert_eq!(state.ac_max_state, Some(100));
         assert_eq!(state.dc_max_state, Some(70));
+        assert_eq!(state.dc_max_freq_mhz, Some(2800));
+        assert_eq!(state.dc_min_parked_cores_pct, Some(60));
+        assert_eq!(state.ac_max_freq_mhz, None);
+        assert_eq!(state.ac_min_parked_cores_pct, None);
         assert!(
-            p.set_processor_settings(false, None, Some(80), None)
+            p.set_processor_settings(false, None, Some(80), None, None, None)
                 .is_err()
         );
         assert!(
-            p.set_processor_settings(true, None, None, Some(101))
+            p.set_processor_settings(true, None, None, Some(101), None, None)
                 .is_err()
         );
         p.set_power_plan(HIGH_PERFORMANCE_PLAN).unwrap();
@@ -293,6 +340,60 @@ mod tests {
         assert!(!p.state.ac_online);
         p.set_power_plan(BALANCED_PLAN).unwrap();
         assert_eq!(p.state, state);
+    }
+
+    #[test]
+    fn profile_processor_limits_are_independent_for_ac_and_dc() {
+        let mut p = MockPowerProvider::new();
+        let cfg = WindowsPowerConfig {
+            max_freq_mhz: Some(0),
+            dc_max_freq_mhz: Some(MIN_CPU_MAX_FREQ_MHZ),
+            min_parked_cores_pct: Some(MAX_CORE_PARKING_PCT),
+            dc_min_parked_cores_pct: Some(MIN_CORE_PARKING_PCT),
+            ..Default::default()
+        };
+        p.apply_windows_config(&cfg, false).unwrap();
+        p.set_processor_settings(false, None, None, None, Some(MAX_CPU_MAX_FREQ_MHZ), None)
+            .unwrap();
+        let state = p.read_state().unwrap();
+        assert_eq!(state.ac_max_freq_mhz, Some(0));
+        assert_eq!(state.dc_max_freq_mhz, Some(MAX_CPU_MAX_FREQ_MHZ));
+        assert_eq!(state.ac_min_parked_cores_pct, Some(100));
+        assert_eq!(state.dc_min_parked_cores_pct, Some(0));
+    }
+
+    #[test]
+    fn rejects_invalid_limits_before_changing_plan_or_indices() {
+        let mut p = MockPowerProvider::new();
+        let before = p.read_state().unwrap();
+        let mut cfg = WindowsPowerConfig {
+            power_plan_guid: Some(HIGH_PERFORMANCE_PLAN.into()),
+            max_freq_mhz: Some(3200),
+            dc_max_freq_mhz: Some(MIN_CPU_MAX_FREQ_MHZ - 1),
+            ..Default::default()
+        };
+        assert!(matches!(
+            p.apply_windows_config(&cfg, true),
+            Err(PowerError::InvalidMaxFrequency)
+        ));
+        cfg.dc_max_freq_mhz = Some(0);
+        cfg.dc_min_parked_cores_pct = Some(MAX_CORE_PARKING_PCT + 1);
+        assert!(matches!(
+            p.apply_windows_config(&cfg, true),
+            Err(PowerError::InvalidCoreParking)
+        ));
+        assert!(matches!(
+            p.set_processor_settings(
+                true,
+                None,
+                None,
+                Some(90),
+                Some(MAX_CPU_MAX_FREQ_MHZ + 1),
+                None
+            ),
+            Err(PowerError::InvalidMaxFrequency)
+        ));
+        assert_eq!(p.read_state().unwrap(), before);
     }
     #[test]
     fn unsupported_mode_does_not_partially_update_indices() {
