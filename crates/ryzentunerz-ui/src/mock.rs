@@ -1,0 +1,407 @@
+use crate::values::{now_ms, tuning_values};
+use ryzentunerz_common::*;
+
+#[cfg(test)]
+mod tests;
+
+pub struct MockUiBackend {
+    state: CoreStatusSnapshot,
+    tuning: TuningParams,
+    baseline_power: PowerState,
+    subscribed: bool,
+    stopped: bool,
+}
+
+impl Default for MockUiBackend {
+    fn default() -> Self {
+        let mut power = PowerState::default();
+        power.available_plans = vec![
+            WindowsPowerPlanInfo {
+                guid: power.active_plan_guid.clone(),
+                name: "Balanced".into(),
+                is_active: true,
+            },
+            WindowsPowerPlanInfo {
+                guid: "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c".into(),
+                name: "High performance".into(),
+                is_active: false,
+            },
+        ];
+        let profiles = [
+            ("oem_default", ProfileKind::OemDefault, None),
+            ("eco", ProfileKind::Eco, Some(15000)),
+            ("balanced", ProfileKind::Balanced, Some(25000)),
+            ("performance", ProfileKind::Performance, Some(35000)),
+            ("gaming", ProfileKind::Gaming, Some(40000)),
+        ]
+        .into_iter()
+        .map(|(id, kind, limit)| Profile {
+            id: id.into(),
+            name: kind.display_name().into(),
+            kind,
+            is_builtin: true,
+            description: "Demo preset. Changes stay in memory.".into(),
+            tuning: TuningParams {
+                stapm_limit_mw: limit,
+                ..Default::default()
+            },
+            windows_power: WindowsPowerConfig::default(),
+        })
+        .collect();
+        let mut mock = Self {
+            state: CoreStatusSnapshot {
+                version: env!("CARGO_PKG_VERSION").into(),
+                is_mock: true,
+                power,
+                active_profile_id: "oem_default".into(),
+                effective_profile_id: "oem_default".into(),
+                backend: BackendStatus {
+                    kind: BackendKind::Mock,
+                    available: true,
+                    ..Default::default()
+                },
+                capabilities: Capabilities {
+                    stapm_limit: true,
+                    fast_limit: true,
+                    slow_limit: true,
+                    tctl_temp: true,
+                    stapm_time: true,
+                    slow_time: true,
+                    igpu_clock: true,
+                    curve_optimizer_all_core: true,
+                    windows_power_plan: true,
+                    windows_power_mode: true,
+                    cpu_boost_mode: true,
+                    ..Default::default()
+                },
+                config: RyzenTunerzConfig {
+                    profiles,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            tuning: TuningParams::default(),
+            baseline_power: PowerState::default(),
+            subscribed: false,
+            stopped: false,
+        };
+        mock.capture();
+        mock
+    }
+}
+
+impl MockUiBackend {
+    fn capture(&mut self) {
+        let p = &self.state.power;
+        self.baseline_power.clone_from(p);
+        self.state.config.oem_snapshot = Some(OemSnapshot {
+            captured_at_unix_s: now_ms() / 1000,
+            cpu_brand: "Mock Mode".into(),
+            family: RyzenFamily::Unsupported,
+            source: OemSnapshotSource::FamilyRatedFallback,
+            tuning: self.tuning.clone(),
+            verified: false,
+            windows_power: WindowsPowerConfig {
+                power_plan_guid: Some(p.active_plan_guid.clone()),
+                power_mode: Some(p.active_power_mode),
+                boost_mode: p.ac_boost_mode,
+                min_processor_state: p.ac_min_state,
+                max_processor_state: p.ac_max_state,
+            },
+        });
+        self.state.config.profiles[0].tuning = self.tuning.clone();
+        self.state.config.profiles[0].windows_power = self
+            .state
+            .config
+            .oem_snapshot
+            .as_ref()
+            .unwrap()
+            .windows_power
+            .clone();
+    }
+
+    fn plan(&mut self, guid: String) -> Result<(), String> {
+        let p = &mut self.state.power;
+        let plan = p
+            .available_plans
+            .iter()
+            .find(|a| a.guid == guid)
+            .ok_or("Unknown power plan")?;
+        p.active_plan_name.clone_from(&plan.name);
+        p.active_plan_guid = guid;
+        p.overlay_supported_on_active_plan = p.active_plan_name == "Balanced";
+        for a in &mut p.available_plans {
+            a.is_active = a.guid == p.active_plan_guid;
+        }
+        Ok(())
+    }
+
+    fn apply(&mut self, id: String, t: TuningParams, w: WindowsPowerConfig) -> Result<(), String> {
+        let consent = &self.state.config.consent;
+        if (t.igpu_clock_mhz.is_some() && !consent.igpu_clock_accepted)
+            || (t.co_all_core.is_some() && !consent.curve_optimizer_accepted)
+        {
+            return Err("Review advanced tuning consent first".into());
+        }
+        if let Some(guid) = w.power_plan_guid {
+            self.plan(guid)?;
+        }
+        let p = &mut self.state.power;
+        if id == "oem_default" {
+            p.clone_from(&self.baseline_power);
+        }
+        if let Some(mode) = w.power_mode {
+            p.active_power_mode = mode;
+        }
+        p.ac_boost_mode = w.boost_mode.or(p.ac_boost_mode);
+        p.ac_min_state = w.min_processor_state.or(p.ac_min_state);
+        p.ac_max_state = w.max_processor_state.or(p.ac_max_state);
+        let mut entries = Vec::new();
+        for (name, value, unit) in tuning_values(&t) {
+            if let Some(value) = value {
+                entries.push(ParamReadback {
+                    name: name.into(),
+                    requested: Some(value),
+                    actual: Some(value),
+                    unit: unit.into(),
+                    status: ApplyParamStatus::Applied,
+                    detail: Some("Demo only. Stored in memory.".into()),
+                });
+            }
+        }
+        self.tuning = t;
+        self.state.requested_vs_actual = Some(RequestedVsActual {
+            profile_id: id.clone(),
+            applied_at_unix_ms: now_ms(),
+            entries,
+            ..Default::default()
+        });
+        self.state.effective_profile_id = id;
+        Ok(())
+    }
+
+    pub fn handle(&mut self, req: IpcRequest) -> IpcResponse {
+        self.execute(req)
+            .unwrap_or_else(|message| IpcResponse::Error {
+                code: "mock".into(),
+                message,
+            })
+    }
+
+    fn execute(&mut self, req: IpcRequest) -> Result<IpcResponse, String> {
+        use IpcRequest::*;
+        if self.stopped {
+            return Err("Mock core stopped".into());
+        }
+        let s = &mut self.state;
+        let c = &mut s.config;
+        let message = match req {
+            GetStatus { include_telemetry } => {
+                let mut status = s.clone();
+                if !include_telemetry || !self.subscribed {
+                    status.telemetry = None;
+                }
+                return Ok(IpcResponse::Status(Box::new(status)));
+            }
+            SetTelemetrySubscription { active } => {
+                self.subscribed = active;
+                return Ok(IpcResponse::Ok {
+                    message: "Subscription updated".into(),
+                });
+            }
+            UpsertProfile { mut profile } => {
+                if profile.name.trim().is_empty() || profile.id.is_empty() {
+                    return Err("Profile needs a name and ID".into());
+                }
+                profile.is_builtin = false;
+                profile.kind = ProfileKind::Custom;
+                if let Some(old) = c.profiles.iter_mut().find(|p| p.id == profile.id) {
+                    if old.is_builtin {
+                        return Err("Duplicate a built-in profile to edit it".into());
+                    }
+                    *old = profile;
+                } else {
+                    c.profiles.push(profile);
+                }
+                "Profile saved"
+            }
+            DeleteProfile { profile_id } => {
+                if s.active_profile_id == profile_id
+                    || c.app_rules.iter().any(|r| r.profile_id == profile_id)
+                {
+                    return Err("Select another active profile and remove any rules using this profile first".into());
+                }
+                let i = c
+                    .profiles
+                    .iter()
+                    .position(|p| p.id == profile_id && !p.is_builtin)
+                    .ok_or("Custom profile not found")?;
+                c.profiles.remove(i);
+                "Profile deleted"
+            }
+            DuplicateProfile {
+                source_id,
+                new_name,
+            } => {
+                let mut profile = c
+                    .profiles
+                    .iter()
+                    .find(|p| p.id == source_id)
+                    .ok_or("Profile not found")?
+                    .clone();
+                profile.name = new_name;
+                profile.id = unique_id(&c.profiles);
+                return self.execute(UpsertProfile { profile });
+            }
+            ExportProfileToml { profile_id } => {
+                let p = c
+                    .profiles
+                    .iter()
+                    .find(|p| p.id == profile_id)
+                    .ok_or("Profile not found")?;
+                return Ok(IpcResponse::ExportedToml {
+                    profile_name: p.name.clone(),
+                    toml_content: toml::to_string_pretty(p).map_err(|e| e.to_string())?,
+                });
+            }
+            ImportProfileToml { toml_content } => {
+                let mut profile: Profile =
+                    toml::from_str(&toml_content).map_err(|e| e.to_string())?;
+                profile.id = unique_id(&c.profiles);
+                return self.execute(UpsertProfile { profile });
+            }
+            ApplyProfile { profile_id } => {
+                let p = c
+                    .profiles
+                    .iter()
+                    .find(|p| p.id == profile_id)
+                    .ok_or("Profile not found")?
+                    .clone();
+                self.apply(profile_id.clone(), p.tuning, p.windows_power)?;
+                self.state.config.active_profile_id.clone_from(&profile_id);
+                self.state.active_profile_id = profile_id;
+                "Profile applied"
+            }
+            ApplyAdHocTuning {
+                tuning,
+                windows_power,
+            } => {
+                self.apply("Manual".into(), tuning, windows_power)?;
+                "Manual tuning applied"
+            }
+            SetWindowsPowerPlan { guid } => {
+                self.plan(guid)?;
+                "Power plan changed"
+            }
+            SetWindowsPowerMode { mode } => {
+                s.power.active_power_mode = mode;
+                "Power mode changed"
+            }
+            SetProcessorPowerSettings {
+                ac,
+                boost_mode,
+                min_state,
+                max_state,
+            } => {
+                let p = &mut s.power;
+                let (boost, min, max) = if ac {
+                    (
+                        &mut p.ac_boost_mode,
+                        &mut p.ac_min_state,
+                        &mut p.ac_max_state,
+                    )
+                } else {
+                    (
+                        &mut p.dc_boost_mode,
+                        &mut p.dc_min_state,
+                        &mut p.dc_max_state,
+                    )
+                };
+                *boost = boost_mode.or(*boost);
+                *min = min_state.or(*min);
+                *max = max_state.or(*max);
+                "Processor settings applied"
+            }
+            SetAdaptiveConfig { config } => {
+                s.adaptive_state.active = config.enabled;
+                s.adaptive_state.current_interval_ms = config.base_interval_ms;
+                c.adaptive = config;
+                "Adaptive settings saved"
+            }
+            UpsertAppRule { rule } => {
+                c.app_rules.retain(|r| r.id != rule.id);
+                c.app_rules.push(rule);
+                "Application rule saved"
+            }
+            DeleteAppRule { rule_id } => {
+                c.app_rules.retain(|r| r.id != rule_id);
+                "Application rule deleted"
+            }
+            GrantConsent {
+                curve_optimizer,
+                igpu_clock,
+            } => {
+                if let Some(value) = curve_optimizer {
+                    c.consent.curve_optimizer_accepted = value;
+                }
+                if let Some(value) = igpu_clock {
+                    c.consent.igpu_clock_accepted = value;
+                }
+                "Consent updated"
+            }
+            RestoreOemSettings => {
+                return self.execute(ApplyProfile {
+                    profile_id: "oem_default".into(),
+                });
+            }
+            RecaptureOemSnapshot => {
+                self.capture();
+                "Baseline captured"
+            }
+            UpdateSettings {
+                theme,
+                start_with_windows,
+                reapply_on_resume,
+                apply_profile_on_startup,
+                ryzenadj_dll_path,
+                ryzenadj_cli_path,
+            } => {
+                c.theme = theme;
+                c.start_with_windows = start_with_windows;
+                c.reapply_on_resume = reapply_on_resume;
+                c.apply_profile_on_startup = apply_profile_on_startup;
+                c.ryzenadj_dll_path = ryzenadj_dll_path;
+                c.ryzenadj_cli_path = ryzenadj_cli_path;
+                "Settings saved"
+            }
+            Shutdown => {
+                self.stopped = true;
+                "Mock core stopped"
+            }
+        };
+        self.state.recent_events.insert(
+            0,
+            EventLogEntry {
+                timestamp_unix_ms: now_ms(),
+                severity: EventSeverity::Info,
+                category: "Mock".into(),
+                message: message.into(),
+            },
+        );
+        self.state.recent_events.truncate(100);
+        Ok(IpcResponse::Ok {
+            message: message.into(),
+        })
+    }
+}
+
+fn unique_id(profiles: &[Profile]) -> String {
+    let mut n = profiles.len();
+    loop {
+        let id = format!("custom-{n}");
+        if !profiles.iter().any(|p| p.id == id) {
+            return id;
+        }
+        n += 1;
+    }
+}

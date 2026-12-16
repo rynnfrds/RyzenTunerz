@@ -1,0 +1,557 @@
+use super::*;
+use egui::{ComboBox, DragValue, Slider};
+use std::ops::RangeInclusive;
+
+const MODES: [WindowsPowerMode; 3] = [
+    WindowsPowerMode::BestPowerEfficiency,
+    WindowsPowerMode::Balanced,
+    WindowsPowerMode::BestPerformance,
+];
+
+fn parameter<T: egui::emath::Numeric>(
+    ui: &mut Ui,
+    label: &str,
+    slot: &mut Option<T>,
+    range: RangeInclusive<T>,
+    initial: T,
+    enabled: bool,
+) {
+    let mut checked = slot.is_some();
+    if ui
+        .add_enabled(enabled, egui::Checkbox::new(&mut checked, label))
+        .changed()
+    {
+        *slot = checked.then_some(initial);
+    }
+    if let Some(value) = slot {
+        ui.add_enabled(
+            enabled,
+            Slider::new(value, range.clone())
+                .show_value(false)
+                .clamping(egui::SliderClamping::Edits),
+        );
+        ui.add_enabled(
+            enabled,
+            DragValue::new(value)
+                .range(range)
+                .clamp_existing_to_range(false),
+        );
+    } else {
+        ui.weak(if enabled { "Unchanged" } else { "Unavailable" });
+        ui.label("");
+    }
+    ui.end_row();
+}
+
+fn can_apply(t: &TuningParams, s: &CoreStatusSnapshot) -> bool {
+    let consent = &s.config.consent;
+    (t.igpu_clock_mhz.is_none() || (s.capabilities.igpu_clock && consent.igpu_clock_accepted))
+        && (t.co_all_core.is_none()
+            || (s.capabilities.curve_optimizer_all_core && consent.curve_optimizer_accepted))
+}
+
+fn boost(ui: &mut Ui, w: &mut WindowsPowerConfig) {
+    ComboBox::from_id_salt("boost")
+        .width(180.0)
+        .selected_text(
+            w.boost_mode
+                .map(|m| m.display_name())
+                .unwrap_or("Unchanged"),
+        )
+        .show_ui(ui, |ui| {
+            ui.selectable_value(&mut w.boost_mode, None, "Unchanged");
+            for &m in ProcessorBoostMode::all() {
+                ui.selectable_value(&mut w.boost_mode, Some(m), m.display_name());
+            }
+        });
+}
+
+fn state(ui: &mut Ui, name: &str, value: &mut Option<u8>, default: u8) {
+    let mut enabled = value.is_some();
+    if ui.checkbox(&mut enabled, name).changed() {
+        *value = enabled.then_some(default);
+    }
+    if let Some(v) = value {
+        ui.add(DragValue::new(v).range(0..=100).suffix(" %"));
+    }
+}
+
+fn valid_states(w: &WindowsPowerConfig) -> bool {
+    w.min_processor_state.unwrap_or(0) <= w.max_processor_state.unwrap_or(100)
+}
+
+fn windows_fields(ui: &mut Ui, w: &mut WindowsPowerConfig, c: &Capabilities) {
+    ui.horizontal_wrapped(|ui| {
+        ui.add_enabled_ui(c.cpu_boost_mode, |ui| {
+            boost(ui, w);
+        });
+        state(ui, "Min", &mut w.min_processor_state, 5);
+        state(ui, "Max", &mut w.max_processor_state, 100);
+    });
+    if !valid_states(w) {
+        ui.colored_label(colors(ui).warning, "Minimum must not exceed maximum.");
+    }
+}
+
+impl Workspace {
+    pub(super) fn tuning(&mut self, ui: &mut Ui, s: &CoreStatusSnapshot) {
+        let profiles = &s.config.profiles;
+        if !self.selected.is_empty()
+            && !profiles.iter().any(|p| p.id == self.selected)
+            && let Some(first) = profiles.first()
+        {
+            self.selected = first.id.clone();
+        }
+        panel(ui, "Profile library", |ui| {
+            ui.add_enabled_ui(self.profile.is_none(), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ComboBox::from_id_salt("profile")
+                        .width(160.0)
+                        .selected_text(profile_name(s, &self.selected))
+                        .show_ui(ui, |ui| {
+                            for p in profiles {
+                                ui.selectable_value(&mut self.selected, p.id.clone(), &p.name);
+                            }
+                        });
+                    if ui.button("New").clicked() {
+                        self.profile = Some(Profile {
+                            id: format!("custom-{}", crate::values::now_ms()),
+                            name: String::new(),
+                            description: String::new(),
+                            kind: ProfileKind::Custom,
+                            ..Default::default()
+                        });
+                    }
+                    if let Some(p) = profiles.iter().find(|p| p.id == self.selected) {
+                        if ui
+                            .add_enabled(!p.is_builtin, egui::Button::new("Edit"))
+                            .clicked()
+                        {
+                            self.profile = Some(p.clone());
+                        }
+                        if ui.button("Duplicate").clicked() {
+                            self.queue(IpcRequest::DuplicateProfile {
+                                source_id: p.id.clone(),
+                                new_name: format!("{} copy", p.name),
+                            });
+                        }
+                        if ui
+                            .add_enabled(!p.is_builtin, egui::Button::new("Delete"))
+                            .clicked()
+                        {
+                            self.confirmation = Some((
+                                "Delete custom profile?",
+                                "The selected profile will be removed from the library.",
+                                IpcRequest::DeleteProfile {
+                                    profile_id: p.id.clone(),
+                                },
+                            ));
+                        }
+                        if ui.button("Export TOML").clicked() {
+                            self.queue(IpcRequest::ExportProfileToml {
+                                profile_id: p.id.clone(),
+                            });
+                        }
+                    }
+                    if ui.button("Import TOML").clicked()
+                        && let Some(path) = self.file(Dialog::Import)
+                    {
+                        match std::fs::read_to_string(path) {
+                            Ok(toml_content) => {
+                                self.queue(IpcRequest::ImportProfileToml { toml_content })
+                            }
+                            Err(e) => self.notice = Some((true, e.to_string())),
+                        }
+                    }
+                });
+                if let Some(p) = profiles.iter().find(|p| p.id == self.selected) {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled_ui(can_apply(&p.tuning, s), |ui| {
+                                primary(ui, "Apply profile")
+                            })
+                            .inner
+                        {
+                            self.queue(IpcRequest::ApplyProfile {
+                                profile_id: p.id.clone(),
+                            });
+                        }
+                        ui.weak(&p.description);
+                    });
+                }
+            });
+            if profiles.iter().all(|p| p.is_builtin) {
+                ui.weak("No custom profiles. Create a profile or duplicate a preset.");
+            }
+        });
+
+        let editing = self.profile.is_some();
+        if let Some(mut profile) = self
+            .profile
+            .take()
+            .or_else(|| profiles.iter().find(|p| p.id == self.selected).cloned())
+        {
+            let original = profile.clone();
+            let mut cancel = false;
+            panel(ui, "Power & thermal limits", |ui| {
+                if editing && !profile.is_builtin {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Name");
+                        ui.text_edit_singleline(&mut profile.name);
+                        ui.label("Description");
+                        ui.text_edit_singleline(&mut profile.description);
+                    });
+                }
+                ui.weak(concat!(
+                    "Check a parameter to request a change. Unchecked ",
+                    "values stay under system control."
+                ));
+                let c = &s.capabilities;
+                let family = s.hardware.family;
+                let active = s.backend.available && s.backend.kind != BackendKind::PowerOnly;
+                let consent = &s.config.consent;
+                let t = &mut profile.tuning;
+                let max = family.max_safe_stapm_mw();
+                let ppt = family.max_safe_ppt_mw();
+                egui::Grid::new("limits")
+                    .spacing([24.0, 8.0])
+                    .show(ui, |ui| {
+                        parameter(
+                            ui,
+                            "STAPM limit (mW)",
+                            &mut t.stapm_limit_mw,
+                            1000..=max,
+                            15000,
+                            active && c.stapm_limit,
+                        );
+                        parameter(
+                            ui,
+                            "Fast PPT (mW)",
+                            &mut t.fast_limit_mw,
+                            1000..=ppt,
+                            25000,
+                            active && c.fast_limit,
+                        );
+                        parameter(
+                            ui,
+                            "Slow PPT (mW)",
+                            &mut t.slow_limit_mw,
+                            1000..=ppt,
+                            20000,
+                            active && c.slow_limit,
+                        );
+                        parameter(
+                            ui,
+                            "Tctl temperature (°C)",
+                            &mut t.tctl_temp_c,
+                            40..=105,
+                            80,
+                            active && c.tctl_temp,
+                        );
+                        parameter(
+                            ui,
+                            "STAPM time (s)",
+                            &mut t.stapm_time_s,
+                            1..=3600,
+                            100,
+                            active && c.stapm_time,
+                        );
+                        parameter(
+                            ui,
+                            "Slow time (s)",
+                            &mut t.slow_time_s,
+                            1..=3600,
+                            10,
+                            active && c.slow_time,
+                        );
+                        parameter(
+                            ui,
+                            "iGPU clock (MHz)",
+                            &mut t.igpu_clock_mhz,
+                            100..=3500,
+                            1000,
+                            active && c.igpu_clock && consent.igpu_clock_accepted,
+                        );
+                        parameter(
+                            ui,
+                            "Curve Optimizer all-core (steps)",
+                            &mut t.co_all_core,
+                            -30..=30,
+                            0,
+                            active
+                                && c.curve_optimizer_all_core
+                                && consent.curve_optimizer_accepted,
+                        );
+                    });
+                ui.horizontal_wrapped(|ui| {
+                    if active
+                        && c.igpu_clock
+                        && !consent.igpu_clock_accepted
+                        && ui.button("Enable iGPU clock...").clicked()
+                    {
+                        self.confirmation = Some((
+                            "Allow iGPU clock changes?",
+                            concat!(
+                                "Changing graphics frequency may cause overheating, ",
+                                "display corruption or system crashes. Confirm only ",
+                                "if you accept these risks."
+                            ),
+                            IpcRequest::GrantConsent {
+                                igpu_clock: Some(true),
+                                curve_optimizer: None,
+                            },
+                        ));
+                    }
+                    if active
+                        && c.curve_optimizer_all_core
+                        && !consent.curve_optimizer_accepted
+                        && ui.button("Enable Curve Optimizer...").clicked()
+                    {
+                        self.confirmation = Some((
+                            "Allow Curve Optimizer?",
+                            concat!(
+                                "Voltage offsets can cause instability, crashes and ",
+                                "data loss. The voltage change in mV per step ",
+                                "varies with hardware. Confirm only if you accept ",
+                                "these risks."
+                            ),
+                            IpcRequest::GrantConsent {
+                                igpu_clock: None,
+                                curve_optimizer: Some(true),
+                            },
+                        ));
+                    }
+                });
+                if editing && !profile.is_builtin {
+                    ui.collapsing("Windows settings saved with this profile", |ui| {
+                        let w = &mut profile.windows_power;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add_enabled_ui(c.windows_power_plan, |ui| {
+                                let selected = w
+                                    .power_plan_guid
+                                    .as_deref()
+                                    .map(|id| {
+                                        s.power
+                                            .available_plans
+                                            .iter()
+                                            .find(|p| p.guid == id)
+                                            .map(|p| p.name.as_str())
+                                            .unwrap_or(id)
+                                    })
+                                    .unwrap_or("Keep current plan");
+                                ComboBox::from_id_salt("profile plan")
+                                    .selected_text(selected)
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut w.power_plan_guid,
+                                            None,
+                                            "Keep current plan",
+                                        );
+                                        for p in &s.power.available_plans {
+                                            ui.selectable_value(
+                                                &mut w.power_plan_guid,
+                                                Some(p.guid.clone()),
+                                                &p.name,
+                                            );
+                                        }
+                                    });
+                            });
+                            ui.add_enabled_ui(c.windows_power_mode, |ui| {
+                                ComboBox::from_id_salt("profile mode")
+                                    .selected_text(
+                                        w.power_mode
+                                            .map(|m| m.display_name())
+                                            .unwrap_or("Keep current mode"),
+                                    )
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut w.power_mode,
+                                            None,
+                                            "Keep current mode",
+                                        );
+                                        for mode in MODES {
+                                            ui.selectable_value(
+                                                &mut w.power_mode,
+                                                Some(mode),
+                                                mode.display_name(),
+                                            );
+                                        }
+                                    });
+                            });
+                        });
+                        windows_fields(ui, w, c);
+                    });
+                }
+                if editing || original != profile {
+                    ui.horizontal_wrapped(|ui| {
+                        if !profile.is_builtin
+                            && ui
+                                .add_enabled_ui(
+                                    !profile.name.trim().is_empty()
+                                        && valid_states(&profile.windows_power),
+                                    |ui| primary(ui, "Save profile"),
+                                )
+                                .inner
+                        {
+                            self.queue(IpcRequest::UpsertProfile {
+                                profile: profile.clone(),
+                            });
+                        }
+                        if ui
+                            .add_enabled(
+                                active
+                                    && can_apply(&profile.tuning, s)
+                                    && valid_states(&profile.windows_power),
+                                egui::Button::new("Apply once"),
+                            )
+                            .clicked()
+                        {
+                            self.queue(IpcRequest::ApplyAdHocTuning {
+                                tuning: profile.tuning.clone(),
+                                windows_power: profile.windows_power.clone(),
+                            });
+                        }
+                        cancel = ui.button("Cancel edits").clicked();
+                    });
+                    if profile.is_builtin {
+                        ui.weak(
+                            "Temporary adjustments only. Duplicate the preset to save changes.",
+                        );
+                    }
+                }
+            });
+            if !cancel && (editing || original != profile) {
+                self.profile = Some(profile);
+            }
+        }
+        overview::readback(ui, s);
+        self.windows_power(ui, s);
+    }
+
+    fn windows_power(&mut self, ui: &mut Ui, s: &CoreStatusSnapshot) {
+        let p = &s.power;
+        let c = &s.capabilities;
+        panel(ui, "Windows power management", |ui| {
+            egui::Grid::new("power")
+                .spacing([24.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label("Windows Power Plan");
+                    ui.add_enabled_ui(
+                        c.windows_power_plan && !p.available_plans.is_empty(),
+                        |ui| {
+                            ComboBox::from_id_salt("plan")
+                                .selected_text(&p.active_plan_name)
+                                .show_ui(ui, |ui| {
+                                    for plan in &p.available_plans {
+                                        if ui
+                                            .selectable_label(
+                                                plan.guid == p.active_plan_guid,
+                                                &plan.name,
+                                            )
+                                            .clicked()
+                                        {
+                                            self.queue(IpcRequest::SetWindowsPowerPlan {
+                                                guid: plan.guid.clone(),
+                                            });
+                                        }
+                                    }
+                                });
+                        },
+                    );
+                    ui.end_row();
+                    ui.label("Windows Power Mode");
+                    ui.add_enabled_ui(
+                        c.windows_power_mode && p.overlay_supported_on_active_plan,
+                        |ui| {
+                            ComboBox::from_id_salt("mode")
+                                .selected_text(p.active_power_mode.display_name())
+                                .show_ui(ui, |ui| {
+                                    for mode in MODES {
+                                        if ui
+                                            .selectable_label(
+                                                mode == p.active_power_mode,
+                                                mode.display_name(),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.queue(IpcRequest::SetWindowsPowerMode { mode });
+                                        }
+                                    }
+                                });
+                        },
+                    );
+                    ui.end_row();
+                });
+            if !p.overlay_supported_on_active_plan
+                || !p
+                    .active_plan_guid
+                    .eq_ignore_ascii_case(&PowerState::default().active_plan_guid)
+            {
+                ui.colored_label(
+                    colors(ui).warning,
+                    "Power Mode may require the Balanced Windows Power Plan.",
+                );
+            }
+            for (i, (label, boost_mode, min_processor_state, max_processor_state)) in [
+                (
+                    "AC   /   Plugged in",
+                    p.ac_boost_mode,
+                    p.ac_min_state,
+                    p.ac_max_state,
+                ),
+                (
+                    "DC   /   Battery",
+                    p.dc_boost_mode,
+                    p.dc_min_state,
+                    p.dc_max_state,
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                ui.separator();
+                ui.strong(format!("{label}    •    Processor boost mode & state"));
+                let current = WindowsPowerConfig {
+                    boost_mode,
+                    min_processor_state,
+                    max_processor_state,
+                    ..Default::default()
+                };
+                let mut draft = self.processor[i].clone().unwrap_or_else(|| current.clone());
+                ui.push_id(label, |ui| {
+                    ui.add_enabled_ui(c.cpu_boost_mode || c.windows_power_plan, |ui| {
+                        windows_fields(ui, &mut draft, c)
+                    });
+                    let changed = draft != current;
+                    let valid = valid_states(&draft)
+                        && (draft.boost_mode.is_some()
+                            || draft.min_processor_state.is_some()
+                            || draft.max_processor_state.is_some());
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                changed && valid,
+                                egui::Button::new(if i == 0 { "Apply AC" } else { "Apply DC" }),
+                            )
+                            .clicked()
+                        {
+                            self.queue(IpcRequest::SetProcessorPowerSettings {
+                                ac: i == 0,
+                                boost_mode: draft.boost_mode,
+                                min_state: draft.min_processor_state,
+                                max_state: draft.max_processor_state,
+                            });
+                        }
+                        if ui
+                            .add_enabled(changed, egui::Button::new("Reset"))
+                            .clicked()
+                        {
+                            draft = current.clone();
+                        }
+                    });
+                });
+                self.processor[i] = (draft != current).then_some(draft);
+            }
+        });
+    }
+}

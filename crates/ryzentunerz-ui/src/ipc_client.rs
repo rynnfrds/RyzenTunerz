@@ -1,0 +1,282 @@
+use std::{
+    ffi::c_void,
+    io,
+    os::windows::process::CommandExt,
+    process::Command,
+    ptr::{null, null_mut},
+    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    thread,
+    time::{Duration, Instant},
+};
+
+use ryzentunerz_common::{IpcRequest, IpcResponse, PIPE_NAME, decode_json_line, encode_json_line};
+use windows_sys::Win32::{
+    Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE},
+    Storage::FileSystem::{OPEN_EXISTING, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT},
+    System::{
+        Pipes::{PeekNamedPipe, WaitNamedPipeW},
+        Threading::CREATE_NO_WINDOW,
+    },
+};
+
+use crate::mock::MockUiBackend;
+#[cfg(test)]
+mod tests;
+
+// The UI manifest omits Win32_Security and Win32_System_IO. Only the null
+// security attributes and synchronous (null OVERLAPPED) variants are used.
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateFileW(
+        name: *const u16,
+        access: u32,
+        share: u32,
+        security: *const c_void,
+        creation: u32,
+        flags: u32,
+        template: HANDLE,
+    ) -> HANDLE;
+    fn WriteFile(
+        handle: HANDLE,
+        data: *const u8,
+        size: u32,
+        written: *mut u32,
+        overlapped: *mut c_void,
+    ) -> i32;
+    fn ReadFile(
+        handle: HANDLE,
+        data: *mut u8,
+        size: u32,
+        read: *mut u32,
+        overlapped: *mut c_void,
+    ) -> i32;
+}
+
+struct Pipe(HANDLE);
+
+impl Drop for Pipe {
+    fn drop(&mut self) {
+        // SAFETY: each successful CreateFileW is owned by exactly one Pipe.
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+
+fn pipe_name(name: &str) -> Vec<u16> {
+    name.encode_utf16().chain([0]).collect()
+}
+
+fn request(endpoint: &str, req: IpcRequest) -> Result<IpcResponse, String> {
+    let line = encode_json_line(&req).map_err(|e| e.to_string())?;
+    let name = pipe_name(endpoint);
+    // SAFETY: name is NUL terminated. No pointers outlive the synchronous calls.
+    let handle = unsafe {
+        WaitNamedPipeW(name.as_ptr(), 300);
+        CreateFileW(
+            name.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            null(),
+            OPEN_EXISTING,
+            SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    let pipe = Pipe(handle);
+    let mut written = 0;
+    let size = u32::try_from(line.len()).map_err(|_| "IPC message too large")?;
+    // SAFETY: line contains size bytes and written points to a valid u32.
+    if unsafe { WriteFile(pipe.0, line.as_ptr(), size, &mut written, null_mut()) } == 0 {
+        return Err(io::Error::last_os_error().to_string());
+    }
+    if written != size {
+        return Err("Incomplete IPC write".into());
+    }
+    let mut bytes = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if Instant::now() >= deadline {
+            return Err("Core response timed out".into());
+        }
+        let mut available = 0;
+        // SAFETY: only the byte count is queried on the live pipe.
+        if unsafe {
+            PeekNamedPipe(
+                pipe.0,
+                null_mut(),
+                0,
+                null_mut(),
+                &mut available,
+                null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error().to_string());
+        }
+        if available == 0 {
+            thread::sleep(Duration::from_millis(8));
+            continue;
+        }
+        let mut chunk = [0u8; 8192];
+        let mut read = 0;
+        let len = available.min(chunk.len() as u32);
+        // SAFETY: len is bounded by the writable buffer and this is the sole reader.
+        if unsafe { ReadFile(pipe.0, chunk.as_mut_ptr(), len, &mut read, null_mut()) } == 0 {
+            return Err(io::Error::last_os_error().to_string());
+        }
+        let chunk = &chunk[..read as usize];
+        if let Some(end) = chunk.iter().position(|&b| b == b'\n') {
+            bytes.extend_from_slice(&chunk[..end]);
+            let json = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
+            return decode_json_line(json).map_err(|e| e.to_string());
+        }
+        bytes.extend_from_slice(chunk);
+        if read == 0 || bytes.len() > 8 * 1024 * 1024 {
+            return Err("Invalid IPC response size".into());
+        }
+    }
+}
+
+fn start_core() -> Result<(), String> {
+    let name = pipe_name(PIPE_NAME);
+    // SAFETY: name is a NUL terminated UTF-16 string. A busy pipe also means a running core.
+    if unsafe { WaitNamedPipeW(name.as_ptr(), 250) } != 0
+        || io::Error::last_os_error().kind() != io::ErrorKind::NotFound
+    {
+        return Ok(());
+    }
+    let exe = std::env::current_exe()
+        .map_err(|e| e.to_string())?
+        .with_file_name("ryzentunerz.exe");
+    let mut child = Command::new(exe)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("Could not start ryzentunerz.exe ({e})"))?;
+    for _ in 0..60 {
+        // SAFETY: name remains valid throughout this loop.
+        if unsafe { WaitNamedPipeW(name.as_ptr(), 100) } != 0 {
+            return Ok(());
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!("Core exited with {status}"));
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Err("Core started but the pipe is not ready. Retry when it is available.".into())
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Connect {
+    Live,
+    Launch,
+    Mock,
+}
+
+type Reply = Result<IpcResponse, String>;
+
+pub struct Client {
+    tx: Option<Sender<IpcRequest>>,
+    pub replies: Receiver<Reply>,
+    stopped: Receiver<()>,
+}
+
+impl Client {
+    pub fn connect(ctx: egui::Context, mode: Connect) -> Self {
+        Self::connect_to(ctx, mode, PIPE_NAME.to_owned())
+    }
+
+    fn connect_to(ctx: egui::Context, mode: Connect, endpoint: String) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let (out, replies) = mpsc::channel();
+        let (done, stopped) = mpsc::channel();
+        thread::spawn(move || {
+            let publish = |result| {
+                let _ = out.send(result);
+                ctx.request_repaint();
+            };
+            if mode == Connect::Launch
+                && let Err(e) = start_core()
+            {
+                publish(Err(e));
+                return;
+            }
+            let mut mock = (mode == Connect::Mock).then(MockUiBackend::default);
+            let mut call = |req| match &mut mock {
+                Some(backend) => Ok(backend.handle(req)),
+                None => request(&endpoint, req),
+            };
+            let subscription = |active| IpcRequest::SetTelemetrySubscription { active };
+            match call(subscription(true)) {
+                Err(e) => {
+                    publish(Err(e));
+                    return;
+                }
+                Ok(error @ IpcResponse::Error { .. }) => publish(Ok(error)),
+                _ => {}
+            }
+            loop {
+                match call(IpcRequest::GetStatus {
+                    include_telemetry: true,
+                }) {
+                    Ok(status @ IpcResponse::Status(_)) => publish(Ok(status)),
+                    Ok(IpcResponse::Error { message, .. }) | Err(message) => {
+                        publish(Err(message));
+                        break;
+                    }
+                    _ => {
+                        publish(Err("Unexpected response to GetStatus".into()));
+                        break;
+                    }
+                }
+                match rx.recv_timeout(Duration::from_secs(1)) {
+                    Ok(cmd) => {
+                        let reply = call(cmd);
+                        let disconnected = reply.is_err();
+                        // Some core commands return the refreshed snapshot directly.
+                        if matches!(
+                            reply,
+                            Ok(IpcResponse::Status(_) | IpcResponse::Telemetry(_))
+                        ) {
+                            publish(Ok(IpcResponse::Ok {
+                                message: "Core updated".into(),
+                            }));
+                        }
+                        publish(reply);
+                        if disconnected {
+                            break;
+                        }
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
+                    Err(RecvTimeoutError::Timeout) => {}
+                }
+            }
+            let _ = call(subscription(false));
+            let _ = done.send(());
+        });
+        Self {
+            tx: Some(tx),
+            replies,
+            stopped,
+        }
+    }
+
+    pub fn send(&self, request: IpcRequest) -> Result<(), String> {
+        self.tx
+            .as_ref()
+            .unwrap()
+            .send(request)
+            .map_err(|_| "IPC worker stopped".into())
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.tx.take();
+        // Give the worker time to unsubscribe, but never hang shutdown on a stalled pipe.
+        let _ = self.stopped.recv_timeout(Duration::from_millis(500));
+    }
+}
