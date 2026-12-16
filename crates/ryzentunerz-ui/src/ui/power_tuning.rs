@@ -55,13 +55,89 @@ fn valid_power_hierarchy(t: &TuningParams) -> bool {
     true
 }
 
+fn hint_supported(hint: CpuPowerHint, caps: &Capabilities) -> bool {
+    match hint {
+        CpuPowerHint::PowerSaving => caps.power_saving_hint,
+        CpuPowerHint::MaxPerformance => caps.max_performance_hint,
+    }
+}
+
+fn supported_settings(t: &TuningParams, s: &CoreStatusSnapshot) -> bool {
+    let c = &s.capabilities;
+    [
+        (t.stapm_limit_mw.is_some(), c.stapm_limit),
+        (t.slow_limit_mw.is_some(), c.slow_limit),
+        (t.fast_limit_mw.is_some(), c.fast_limit),
+        (t.tctl_temp_c.is_some(), c.tctl_temp),
+        (t.stapm_time_s.is_some(), c.stapm_time),
+        (t.slow_time_s.is_some(), c.slow_time),
+        (t.igpu_clock_mhz.is_some(), c.igpu_clock),
+        (t.co_all_core.is_some(), c.curve_optimizer_all_core),
+        (
+            t.vrm_current_ma.is_some()
+                || t.vrmmax_current_ma.is_some()
+                || t.vrmsoc_current_ma.is_some()
+                || t.vrmsocmax_current_ma.is_some(),
+            c.vrm_current_limits,
+        ),
+        (
+            t.apu_skin_temp_c.is_some(),
+            c.skin_temp_limits && s.hardware.family != RyzenFamily::StrixPoint,
+        ),
+        (t.dgpu_skin_temp_c.is_some(), c.skin_temp_limits),
+        (
+            t.min_gfxclk_mhz.is_some() || t.max_gfxclk_mhz.is_some(),
+            c.igpu_clock_range,
+        ),
+        (
+            t.min_fclk_mhz.is_some() || t.max_fclk_mhz.is_some(),
+            c.fclk_clock_range,
+        ),
+    ]
+    .into_iter()
+    .all(|(requested, supported)| !requested || supported)
+        && t.cpu_boost_hint.is_none_or(|hint| hint_supported(hint, c))
+}
+
+fn has_required_consent(t: &TuningParams, consent: &UserConsent) -> bool {
+    (consent.igpu_clock_accepted
+        || [
+            t.igpu_clock_mhz,
+            t.min_gfxclk_mhz,
+            t.max_gfxclk_mhz,
+            t.min_fclk_mhz,
+            t.max_fclk_mhz,
+        ]
+        .iter()
+        .all(Option::is_none))
+        && (t.co_all_core.is_none() || consent.curve_optimizer_accepted)
+}
+
 fn can_apply(t: &TuningParams, s: &CoreStatusSnapshot) -> bool {
-    let consent = &s.config.consent;
     valid_power_hierarchy(t)
-        && (t.igpu_clock_mhz.is_none()
-            || (s.capabilities.igpu_clock && consent.igpu_clock_accepted))
-        && (t.co_all_core.is_none()
-            || (s.capabilities.curve_optimizer_all_core && consent.curve_optimizer_accepted))
+        && supported_settings(t, s)
+        && has_required_consent(t, &s.config.consent)
+}
+
+fn cpu_power_hint(ui: &mut Ui, value: &mut Option<CpuPowerHint>, c: &Capabilities, active: bool) {
+    ui.label("CPU power hint");
+    ui.add_enabled_ui(
+        active && (c.power_saving_hint || c.max_performance_hint || value.is_some()),
+        |ui| {
+            ComboBox::from_id_salt("cpu_power_hint")
+                .width(112.0)
+                .selected_text(value.map(CpuPowerHint::display_name).unwrap_or("Unchanged"))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(value, None, "Unchanged");
+                    for hint in [CpuPowerHint::PowerSaving, CpuPowerHint::MaxPerformance] {
+                        ui.add_enabled_ui(hint_supported(hint, c), |ui| {
+                            ui.selectable_value(value, Some(hint), hint.display_name());
+                        });
+                    }
+                });
+        },
+    );
+    ui.end_row();
 }
 
 fn boost(ui: &mut Ui, w: &mut WindowsPowerConfig) {
@@ -407,17 +483,109 @@ impl Workspace {
                                 && c.curve_optimizer_all_core
                                 && consent.curve_optimizer_accepted,
                         );
+                        parameter(
+                            ui,
+                            "TDC VDD (mA)",
+                            "Sustained current limit for the CPU rail.",
+                            &mut t.vrm_current_ma,
+                            MIN_VRM_CURRENT_MA..=MAX_VRM_CURRENT_MA,
+                            30000,
+                            active && c.vrm_current_limits,
+                        );
+                        parameter(
+                            ui,
+                            "EDC VDD (mA)",
+                            "Peak current limit for the CPU rail.",
+                            &mut t.vrmmax_current_ma,
+                            MIN_VRM_CURRENT_MA..=MAX_VRM_CURRENT_MA,
+                            50000,
+                            active && c.vrm_current_limits,
+                        );
+                        parameter(
+                            ui,
+                            "TDC SoC (mA)",
+                            "Sustained current limit for the SoC rail.",
+                            &mut t.vrmsoc_current_ma,
+                            MIN_VRM_CURRENT_MA..=MAX_VRM_CURRENT_MA,
+                            15000,
+                            active && c.vrm_current_limits,
+                        );
+                        parameter(
+                            ui,
+                            "EDC SoC (mA)",
+                            "Peak current limit for the SoC rail.",
+                            &mut t.vrmsocmax_current_ma,
+                            MIN_VRM_CURRENT_MA..=MAX_VRM_CURRENT_MA,
+                            20000,
+                            active && c.vrm_current_limits,
+                        );
+                        parameter(
+                            ui,
+                            "APU skin temp (°C)",
+                            "APU skin temperature limit (STT). Firmware may reject it.",
+                            &mut t.apu_skin_temp_c,
+                            MIN_SKIN_TEMP_C..=MAX_SKIN_TEMP_C,
+                            45,
+                            active && c.skin_temp_limits && family != RyzenFamily::StrixPoint,
+                        );
+                        parameter(
+                            ui,
+                            "dGPU skin temp (°C)",
+                            "Discrete GPU skin temperature limit (STT). Firmware may reject it.",
+                            &mut t.dgpu_skin_temp_c,
+                            MIN_SKIN_TEMP_C..=MAX_SKIN_TEMP_C,
+                            45,
+                            active && c.skin_temp_limits,
+                        );
+                        parameter(
+                            ui,
+                            "Min iGPU clock (MHz)",
+                            "Forced minimum integrated graphics clock. Firmware readback is unavailable.",
+                            &mut t.min_gfxclk_mhz,
+                            MIN_GFXCLK_MHZ..=MAX_GFXCLK_MHZ,
+                            400,
+                            active && c.igpu_clock_range && consent.igpu_clock_accepted,
+                        );
+                        parameter(
+                            ui,
+                            "Max iGPU clock (MHz)",
+                            "Forced maximum integrated graphics clock. Firmware readback is unavailable.",
+                            &mut t.max_gfxclk_mhz,
+                            MIN_GFXCLK_MHZ..=MAX_GFXCLK_MHZ,
+                            1500,
+                            active && c.igpu_clock_range && consent.igpu_clock_accepted,
+                        );
+                        parameter(
+                            ui,
+                            "Min FCLK (MHz)",
+                            "Forced minimum Infinity Fabric clock. Firmware readback is unavailable.",
+                            &mut t.min_fclk_mhz,
+                            MIN_FCLK_MHZ..=MAX_FCLK_MHZ,
+                            400,
+                            active && c.fclk_clock_range && consent.igpu_clock_accepted,
+                        );
+                        parameter(
+                            ui,
+                            "Max FCLK (MHz)",
+                            "Forced maximum Infinity Fabric clock. Firmware readback is unavailable.",
+                            &mut t.max_fclk_mhz,
+                            MIN_FCLK_MHZ..=MAX_FCLK_MHZ,
+                            1200,
+                            active && c.fclk_clock_range && consent.igpu_clock_accepted,
+                        );
+                        cpu_power_hint(ui, &mut t.cpu_boost_hint, c, active);
                     });
                 ui.horizontal_wrapped(|ui| {
                     if active
-                        && c.igpu_clock
+                        && (c.igpu_clock || c.igpu_clock_range || c.fclk_clock_range)
                         && !consent.igpu_clock_accepted
-                        && ui.button("Enable Graphics clock...").clicked()
+                        && ui.button("Enable iGPU/FCLK clock forcing...").clicked()
                     {
                         self.confirmation = Some((
-                            "Allow Graphics clock (iGPU) changes?",
+                            "Allow iGPU and FCLK clock forcing?",
                             concat!(
-                                "Changing graphics frequency may cause overheating, ",
+                                "This covers fixed iGPU clocks and iGPU/FCLK ranges. ",
+                                "Forcing clocks may cause overheating, ",
                                 "display corruption or system crashes. Confirm only ",
                                 "if you accept these risks."
                             ),
@@ -539,6 +707,17 @@ impl Workspace {
                     ui.colored_label(
                         colors(ui).warning,
                         "Power limits must satisfy Sustained <= Medium burst <= Short burst (STAPM <= Slow PPT <= Fast PPT).",
+                    );
+                }
+                if !supported_settings(&profile.tuning, s) {
+                    ui.colored_label(
+                        colors(ui).warning,
+                        "This profile requests settings unavailable on this hardware or backend.",
+                    );
+                } else if !has_required_consent(&profile.tuning, consent) {
+                    ui.colored_label(
+                        colors(ui).warning,
+                        "Grant consent before applying the requested clock or undervolt settings.",
                     );
                 }
                 if editing || original != profile {
@@ -750,5 +929,125 @@ mod tests {
         config.dc_max_freq_mhz = None;
         config.dc_min_parked_cores_pct = Some(MAX_CORE_PARKING_PCT + 1);
         assert!(!valid_windows_config(&config));
+    }
+
+    #[test]
+    fn new_clock_fields_require_consent_and_their_own_capability() {
+        let mut s = CoreStatusSnapshot::default();
+        for t in [
+            TuningParams {
+                min_gfxclk_mhz: Some(400),
+                ..Default::default()
+            },
+            TuningParams {
+                max_gfxclk_mhz: Some(1200),
+                ..Default::default()
+            },
+            TuningParams {
+                min_fclk_mhz: Some(500),
+                ..Default::default()
+            },
+            TuningParams {
+                max_fclk_mhz: Some(1000),
+                ..Default::default()
+            },
+        ] {
+            s.capabilities.igpu_clock_range = true;
+            s.capabilities.fclk_clock_range = true;
+            s.config.consent.igpu_clock_accepted = false;
+            assert!(!can_apply(&t, &s));
+            s.config.consent.igpu_clock_accepted = true;
+            assert!(can_apply(&t, &s));
+            s.capabilities.igpu_clock_range =
+                t.min_gfxclk_mhz.is_none() && t.max_gfxclk_mhz.is_none();
+            s.capabilities.fclk_clock_range = t.min_fclk_mhz.is_none() && t.max_fclk_mhz.is_none();
+            assert!(!can_apply(&t, &s));
+        }
+    }
+
+    #[test]
+    fn blocks_unsupported_vrm_skin_and_power_hint_requests() {
+        let mut s = CoreStatusSnapshot::default();
+        let mut t = TuningParams {
+            vrmsocmax_current_ma: Some(20_000),
+            apu_skin_temp_c: Some(46),
+            cpu_boost_hint: Some(CpuPowerHint::MaxPerformance),
+            ..Default::default()
+        };
+        assert!(!can_apply(&t, &s));
+        s.capabilities.vrm_current_limits = true;
+        s.capabilities.skin_temp_limits = true;
+        s.capabilities.power_saving_hint = true;
+        assert!(!can_apply(&t, &s));
+        t.cpu_boost_hint = Some(CpuPowerHint::PowerSaving);
+        assert!(can_apply(&t, &s));
+        s.hardware.family = RyzenFamily::StrixPoint;
+        assert!(!can_apply(&t, &s));
+        t.apu_skin_temp_c = None;
+        t.dgpu_skin_temp_c = Some(50);
+        assert!(can_apply(&t, &s));
+        s.capabilities.skin_temp_limits = false;
+        assert!(!can_apply(&t, &s));
+        s.capabilities.skin_temp_limits = true;
+        s.capabilities.vrm_current_limits = false;
+        assert!(!can_apply(&t, &s));
+    }
+
+    #[test]
+    fn populated_hardware_controls_fit_minimum_window_width() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        let mut s = CoreStatusSnapshot::default();
+        s.backend.available = true;
+        s.backend.kind = BackendKind::Mock;
+        s.hardware.family = RyzenFamily::Raven;
+        s.capabilities = Capabilities {
+            vrm_current_limits: true,
+            igpu_clock_range: true,
+            fclk_clock_range: true,
+            power_saving_hint: true,
+            max_performance_hint: true,
+            ..Default::default()
+        };
+        s.config.consent.igpu_clock_accepted = true;
+        let mut screen = Workspace {
+            page: Page::Tuning,
+            profile: Some(Profile {
+                name: "Tuning test".into(),
+                tuning: TuningParams {
+                    vrm_current_ma: Some(MAX_VRM_CURRENT_MA),
+                    vrmmax_current_ma: Some(MAX_VRM_CURRENT_MA),
+                    vrmsoc_current_ma: Some(MAX_VRM_CURRENT_MA),
+                    vrmsocmax_current_ma: Some(MAX_VRM_CURRENT_MA),
+                    min_gfxclk_mhz: Some(MIN_GFXCLK_MHZ),
+                    max_gfxclk_mhz: Some(MAX_GFXCLK_MHZ),
+                    min_fclk_mhz: Some(MIN_FCLK_MHZ),
+                    max_fclk_mhz: Some(MAX_FCLK_MHZ),
+                    cpu_boost_hint: Some(CpuPowerHint::MaxPerformance),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for pass in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(920.0, 1100.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| screen.content(ui, &s));
+            output.textures_delta.clear();
+            if pass == 2 {
+                for shape in output.shapes {
+                    if let egui::Shape::Text(t) = shape.shape {
+                        assert!(t.pos.x + t.galley.size().x <= 920.0, "{}", t.galley.text());
+                    }
+                }
+            }
+            assert!(screen.request.is_none());
+        }
     }
 }

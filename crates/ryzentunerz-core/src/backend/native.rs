@@ -107,6 +107,12 @@ api! {
     get_tctl_temp_value: Getter,
     get_stapm_time: Getter,
     get_slow_time: Getter,
+    get_vrm_current: Getter,
+    get_vrmmax_current: Getter,
+    get_vrmsoc_current: Getter,
+    get_vrmsocmax_current: Getter,
+    get_apu_skin_temp_limit: Getter,
+    get_dgpu_skin_temp_limit: Getter,
     get_socket_power: Getter,
     get_soc_power: Getter,
     get_gfx_clk: Getter,
@@ -118,6 +124,16 @@ api! {
     set_tctl_temp: Setter,
     set_stapm_time: Setter,
     set_slow_time: Setter,
+    set_vrm_current: Setter,
+    set_vrmmax_current: Setter,
+    set_vrmsoc_current: Setter,
+    set_vrmsocmax_current: Setter,
+    set_apu_skin_temp_limit: Setter,
+    set_dgpu_skin_temp_limit: Setter,
+    set_min_gfxclk_freq: Setter,
+    set_max_gfxclk_freq: Setter,
+    set_min_fclk_freq: Setter,
+    set_max_fclk_freq: Setter,
     set_gfx_clk: Setter,
     set_coall: Setter,
     set_power_saving: Action,
@@ -245,6 +261,12 @@ impl LibRyzenAdjBackend {
             get(a.get_stapm_time),
             get(a.get_slow_time),
         );
+        sample.limits.vrm_current_ma = rounded_limit(get(a.get_vrm_current), 1000.);
+        sample.limits.vrmmax_current_ma = rounded_limit(get(a.get_vrmmax_current), 1000.);
+        sample.limits.vrmsoc_current_ma = rounded_limit(get(a.get_vrmsoc_current), 1000.);
+        sample.limits.vrmsocmax_current_ma = rounded_limit(get(a.get_vrmsocmax_current), 1000.);
+        sample.limits.apu_skin_temp_c = rounded_limit(get(a.get_apu_skin_temp_limit), 1.);
+        sample.limits.dgpu_skin_temp_c = rounded_limit(get(a.get_dgpu_skin_temp_limit), 1.);
         sample
     }
 }
@@ -287,6 +309,16 @@ impl HardwareBackend for LibRyzenAdjBackend {
                 TctlTempC(v) => (a.set_tctl_temp)(h, v),
                 StapmTimeS(v) => (a.set_stapm_time)(h, v),
                 SlowTimeS(v) => (a.set_slow_time)(h, v),
+                VrmCurrentMa(v) => (a.set_vrm_current)(h, v),
+                VrmMaxCurrentMa(v) => (a.set_vrmmax_current)(h, v),
+                VrmSocCurrentMa(v) => (a.set_vrmsoc_current)(h, v),
+                VrmSocMaxCurrentMa(v) => (a.set_vrmsocmax_current)(h, v),
+                ApuSkinTempC(v) => (a.set_apu_skin_temp_limit)(h, v),
+                DgpuSkinTempC(v) => (a.set_dgpu_skin_temp_limit)(h, v),
+                MinGfxClkMhz(v) => (a.set_min_gfxclk_freq)(h, v),
+                MaxGfxClkMhz(v) => (a.set_max_gfxclk_freq)(h, v),
+                MinFclkMhz(v) => (a.set_min_fclk_freq)(h, v),
+                MaxFclkMhz(v) => (a.set_max_fclk_freq)(h, v),
                 GfxClkMhz(v) => (a.set_gfx_clk)(h, v),
                 CoAllCoreEncoded(v) => (a.set_coall)(h, v),
                 PowerSaving => (a.set_power_saving)(h),
@@ -302,6 +334,17 @@ impl HardwareBackend for LibRyzenAdjBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rounds_pm_readings_without_a_dll() {
+        assert_eq!(rounded_limit(Some(33.25), 1000.), Some(33_250));
+        assert_eq!(rounded_limit(Some(44.6), 1.), Some(45));
+        assert_eq!(rounded_limit(Some(0.), 1.), Some(0));
+        for bad in [f32::NAN, f32::INFINITY, -0.1, f32::MAX] {
+            assert_eq!(rounded_limit(Some(bad), 1.), None);
+        }
+        assert_eq!(rounded_limit(None, 1.), None);
+    }
     #[test]
     fn maps_abi_errors_without_loading_dll() {
         assert!(check(0).is_ok());

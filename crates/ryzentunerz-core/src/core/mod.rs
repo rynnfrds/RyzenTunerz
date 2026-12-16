@@ -155,6 +155,8 @@ fn current_windows_power_from_state(state: &PowerState) -> WindowsPowerConfig {
 }
 
 fn verified_limits_from_report(report: &RequestedVsActual) -> Option<TuningParams> {
+    use ryzentunerz_common::CpuPowerHint;
+
     let mut verified = TuningParams::default();
     let mut any = false;
     for entry in &report.entries {
@@ -164,37 +166,43 @@ fn verified_limits_from_report(report: &RequestedVsActual) -> Option<TuningParam
         ) {
             continue;
         }
-        let Some(val) = entry.actual.filter(|v| v.is_finite() && *v > 0.0) else {
+        let Some(val) = entry.actual.filter(|v| v.is_finite()) else {
             continue;
         };
-        let rounded = val.round() as u32;
-        match entry.name.as_str() {
-            "stapm_limit_mw" => {
-                verified.stapm_limit_mw = Some(rounded);
-                any = true;
-            }
-            "slow_limit_mw" => {
-                verified.slow_limit_mw = Some(rounded);
-                any = true;
-            }
-            "fast_limit_mw" => {
-                verified.fast_limit_mw = Some(rounded);
-                any = true;
-            }
-            "tctl_temp_c" => {
-                verified.tctl_temp_c = Some(rounded);
-                any = true;
-            }
-            "stapm_time_s" => {
-                verified.stapm_time_s = Some(rounded);
-                any = true;
-            }
-            "slow_time_s" => {
-                verified.slow_time_s = Some(rounded);
-                any = true;
-            }
-            _ => {}
+        if entry.name == "cpu_boost_hint" {
+            verified.cpu_boost_hint = match val {
+                0.0 => Some(CpuPowerHint::PowerSaving),
+                1.0 => Some(CpuPowerHint::MaxPerformance),
+                _ => continue,
+            };
+            any = true;
+            continue;
         }
+        if val <= 0.0 || val >= f64::from(u32::MAX) {
+            continue;
+        }
+        let rounded = val.round() as u32;
+        let slot = match entry.name.as_str() {
+            "stapm_limit_mw" => &mut verified.stapm_limit_mw,
+            "slow_limit_mw" => &mut verified.slow_limit_mw,
+            "fast_limit_mw" => &mut verified.fast_limit_mw,
+            "tctl_temp_c" => &mut verified.tctl_temp_c,
+            "stapm_time_s" => &mut verified.stapm_time_s,
+            "slow_time_s" => &mut verified.slow_time_s,
+            "vrm_current_ma" => &mut verified.vrm_current_ma,
+            "vrmmax_current_ma" => &mut verified.vrmmax_current_ma,
+            "vrmsoc_current_ma" => &mut verified.vrmsoc_current_ma,
+            "vrmsocmax_current_ma" => &mut verified.vrmsocmax_current_ma,
+            "apu_skin_temp_c" => &mut verified.apu_skin_temp_c,
+            "dgpu_skin_temp_c" => &mut verified.dgpu_skin_temp_c,
+            "min_gfxclk_mhz" => &mut verified.min_gfxclk_mhz,
+            "max_gfxclk_mhz" => &mut verified.max_gfxclk_mhz,
+            "min_fclk_mhz" => &mut verified.min_fclk_mhz,
+            "max_fclk_mhz" => &mut verified.max_fclk_mhz,
+            _ => continue,
+        };
+        *slot = Some(rounded);
+        any = true;
     }
     any.then_some(verified)
 }

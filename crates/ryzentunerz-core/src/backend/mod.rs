@@ -43,6 +43,16 @@ pub enum TuningParamCommand {
     TctlTempC(u32),
     StapmTimeS(u32),
     SlowTimeS(u32),
+    VrmCurrentMa(u32),
+    VrmMaxCurrentMa(u32),
+    VrmSocCurrentMa(u32),
+    VrmSocMaxCurrentMa(u32),
+    ApuSkinTempC(u32),
+    DgpuSkinTempC(u32),
+    MinGfxClkMhz(u32),
+    MaxGfxClkMhz(u32),
+    MinFclkMhz(u32),
+    MaxFclkMhz(u32),
     GfxClkMhz(u32),
     CoAllCoreEncoded(u32),
     PowerSaving,
@@ -55,6 +65,14 @@ pub struct BackendTelemetryReadout {
     pub limits: TuningParams,
 }
 
+fn rounded_limit(value: Option<f32>, scale: f32) -> Option<u32> {
+    value
+        .filter(|v| v.is_finite() && *v >= 0.)
+        .map(|v| (v * scale).round())
+        .filter(|v| *v < u32::MAX as f32)
+        .map(|v| v as u32)
+}
+
 impl BackendTelemetryReadout {
     // Only PM limit fields are suitable for verification. Instantaneous GFX clock
     // and CCLK setpoint cannot verify a forced frequency or a power hint.
@@ -64,21 +82,13 @@ impl BackendTelemetryReadout {
         stapm_time: Option<f32>,
         slow_time: Option<f32>,
     ) {
-        fn rounded(value: Option<f32>, scale: f32) -> Option<u32> {
-            value
-                .map(|v| (v * scale).round())
-                .filter(|v| v.is_finite() && *v > 0. && *v < u32::MAX as f32)
-                .map(|v| v as u32)
-        }
-        self.limits = TuningParams {
-            stapm_limit_mw: rounded(self.telemetry.stapm_limit_w, 1000.),
-            fast_limit_mw: rounded(self.telemetry.fast_limit_w, 1000.),
-            slow_limit_mw: rounded(self.telemetry.slow_limit_w, 1000.),
-            tctl_temp_c: rounded(tctl, 1.),
-            stapm_time_s: rounded(stapm_time, 1.),
-            slow_time_s: rounded(slow_time, 1.),
-            ..Default::default()
-        };
+        let positive = |value, scale| rounded_limit(value, scale).filter(|v| *v > 0);
+        self.limits.stapm_limit_mw = positive(self.telemetry.stapm_limit_w, 1000.);
+        self.limits.fast_limit_mw = positive(self.telemetry.fast_limit_w, 1000.);
+        self.limits.slow_limit_mw = positive(self.telemetry.slow_limit_w, 1000.);
+        self.limits.tctl_temp_c = positive(tctl, 1.);
+        self.limits.stapm_time_s = positive(stapm_time, 1.);
+        self.limits.slow_time_s = positive(slow_time, 1.);
     }
 }
 

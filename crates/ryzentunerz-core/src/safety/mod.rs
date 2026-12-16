@@ -1,9 +1,11 @@
 use crate::backend::{BackendError, HardwareBackend, TuningParamCommand};
 use ryzentunerz_common::{
-    ApplyParamStatus, Capabilities, CpuPowerHint, HardwareInfo, MAX_CO_ALL_CORE,
-    MAX_IGPU_CLOCK_MHZ, MAX_TCTL_TEMP_C, MAX_TIME_CONSTANT_S, MIN_CO_ALL_CORE, MIN_IGPU_CLOCK_MHZ,
-    MIN_POWER_LIMIT_MW, MIN_TCTL_TEMP_C, MIN_TIME_CONSTANT_S, OemSnapshot, OemSnapshotSource,
-    ParamReadback, RequestedVsActual, TuningParams, UserConsent, WindowsPowerConfig,
+    ApplyParamStatus, Capabilities, CpuPowerHint, HardwareInfo, MAX_CO_ALL_CORE, MAX_FCLK_MHZ,
+    MAX_GFXCLK_MHZ, MAX_IGPU_CLOCK_MHZ, MAX_SKIN_TEMP_C, MAX_TCTL_TEMP_C, MAX_TIME_CONSTANT_S,
+    MAX_VRM_CURRENT_MA, MIN_CO_ALL_CORE, MIN_FCLK_MHZ, MIN_GFXCLK_MHZ, MIN_IGPU_CLOCK_MHZ,
+    MIN_POWER_LIMIT_MW, MIN_SKIN_TEMP_C, MIN_TCTL_TEMP_C, MIN_TIME_CONSTANT_S, MIN_VRM_CURRENT_MA,
+    OemSnapshot, OemSnapshotSource, ParamReadback, RequestedVsActual, RyzenFamily, TuningParams,
+    UserConsent, WindowsPowerConfig,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -75,7 +77,7 @@ struct Request {
     cmd: TuningParamCommand,
     supported: bool,
     consented: bool,
-    read: fn(&TuningParams) -> Option<f64>,
+    read: Option<fn(&TuningParams) -> Option<f64>>,
 }
 
 impl Request {
@@ -96,8 +98,12 @@ impl Request {
     }
 
     fn matches(&self, value: f64) -> bool {
-        // PM power limits can be quantized to tenths of a watt.
-        let tolerance = if self.unit == "mW" { 100. } else { 0. };
+        let tolerance = match self.unit {
+            "mW" => 100.,
+            "mA" => 1000.,
+            "°C" => 1.,
+            _ => 0.,
+        };
         (self.value - value).abs() <= tolerance
     }
 }
@@ -122,16 +128,33 @@ fn requests(
     let ppt = info.family.max_safe_ppt_mw();
     macro_rules! add {
         ($field:ident,$unit:literal,$min:expr,$max:expr,$cmd:ident,$cap:ident,$allowed:expr) => {
+            add!(
+                $field,
+                $unit,
+                $min,
+                $max,
+                $cmd,
+                c.$cap,
+                $allowed,
+                Some(|a| a.$field.map(f64::from))
+            );
+        };
+        ($field:ident,$unit:literal,$min:expr,$max:expr,$cmd:ident,$supported:expr,$allowed:expr,$read:expr) => {
             if let Some(v) = p.$field {
-                bound(stringify!($field), v.into(), $min, i64::from($max))?;
+                bound(
+                    stringify!($field),
+                    v.into(),
+                    i64::from($min),
+                    i64::from($max),
+                )?;
                 result.push(Request {
                     name: stringify!($field),
                     unit: $unit,
                     value: v.into(),
                     cmd: $cmd(v),
-                    supported: c.$cap,
+                    supported: $supported,
                     consented: $allowed,
-                    read: |a| a.$field.map(f64::from),
+                    read: $read,
                 });
             }
         };
@@ -200,6 +223,106 @@ fn requests(
         igpu_clock,
         consent.igpu_clock_accepted
     );
+    add!(
+        vrm_current_ma,
+        "mA",
+        MIN_VRM_CURRENT_MA,
+        MAX_VRM_CURRENT_MA,
+        VrmCurrentMa,
+        c.vrm_current_limits,
+        true,
+        Some(|a| a.vrm_current_ma.map(f64::from))
+    );
+    add!(
+        vrmmax_current_ma,
+        "mA",
+        MIN_VRM_CURRENT_MA,
+        MAX_VRM_CURRENT_MA,
+        VrmMaxCurrentMa,
+        c.vrm_current_limits,
+        true,
+        Some(|a| a.vrmmax_current_ma.map(f64::from))
+    );
+    add!(
+        vrmsoc_current_ma,
+        "mA",
+        MIN_VRM_CURRENT_MA,
+        MAX_VRM_CURRENT_MA,
+        VrmSocCurrentMa,
+        c.vrm_current_limits,
+        true,
+        Some(|a| a.vrmsoc_current_ma.map(f64::from))
+    );
+    add!(
+        vrmsocmax_current_ma,
+        "mA",
+        MIN_VRM_CURRENT_MA,
+        MAX_VRM_CURRENT_MA,
+        VrmSocMaxCurrentMa,
+        c.vrm_current_limits,
+        true,
+        Some(|a| a.vrmsocmax_current_ma.map(f64::from))
+    );
+    add!(
+        apu_skin_temp_c,
+        "°C",
+        MIN_SKIN_TEMP_C,
+        MAX_SKIN_TEMP_C,
+        ApuSkinTempC,
+        c.skin_temp_limits && info.family != RyzenFamily::StrixPoint,
+        true,
+        Some(|a| a.apu_skin_temp_c.map(f64::from))
+    );
+    add!(
+        dgpu_skin_temp_c,
+        "°C",
+        MIN_SKIN_TEMP_C,
+        MAX_SKIN_TEMP_C,
+        DgpuSkinTempC,
+        c.skin_temp_limits,
+        true,
+        Some(|a| a.dgpu_skin_temp_c.map(f64::from))
+    );
+    add!(
+        min_gfxclk_mhz,
+        "MHz",
+        MIN_GFXCLK_MHZ,
+        MAX_GFXCLK_MHZ,
+        MinGfxClkMhz,
+        c.igpu_clock_range,
+        consent.igpu_clock_accepted,
+        None
+    );
+    add!(
+        max_gfxclk_mhz,
+        "MHz",
+        MIN_GFXCLK_MHZ,
+        MAX_GFXCLK_MHZ,
+        MaxGfxClkMhz,
+        c.igpu_clock_range,
+        consent.igpu_clock_accepted,
+        None
+    );
+    add!(
+        min_fclk_mhz,
+        "MHz",
+        MIN_FCLK_MHZ,
+        MAX_FCLK_MHZ,
+        MinFclkMhz,
+        c.fclk_clock_range,
+        consent.igpu_clock_accepted,
+        None
+    );
+    add!(
+        max_fclk_mhz,
+        "MHz",
+        MIN_FCLK_MHZ,
+        MAX_FCLK_MHZ,
+        MaxFclkMhz,
+        c.fclk_clock_range,
+        consent.igpu_clock_accepted,
+        None
+    );
     if let Some(offset) = p.co_all_core {
         result.push(Request {
             name: "co_all_core",
@@ -208,7 +331,7 @@ fn requests(
             cmd: CoAllCoreEncoded(encode_coall(offset)?),
             supported: c.curve_optimizer_all_core,
             consented: consent.curve_optimizer_accepted,
-            read: |a| a.co_all_core.map(f64::from),
+            read: Some(|a| a.co_all_core.map(f64::from)),
         });
     }
     if let Some(hint) = p.cpu_boost_hint {
@@ -223,7 +346,7 @@ fn requests(
             cmd,
             supported,
             consented: true,
-            read: |a| a.cpu_boost_hint.map(hint_value),
+            read: Some(|a| a.cpu_boost_hint.map(hint_value)),
         });
     }
     Ok(result)
@@ -269,14 +392,44 @@ pub fn capture_oem_snapshot(
     info: &HardwareInfo,
     win_power: WindowsPowerConfig,
 ) -> OemSnapshot {
-    let actual = limits(backend).ok().filter(|p| {
-        backend.family() == info.family
-            && p.stapm_limit_mw.is_some()
-            && p.fast_limit_mw.is_some()
-            && p.slow_limit_mw.is_some()
-            && validate_tuning_params(p, info, &Capabilities::default(), &UserConsent::default())
+    let actual = limits(backend)
+        .ok()
+        .map(|mut p| {
+            // Some PM tables report zero or a value outside the writable range.
+            // Keep the usable OEM limits so those readings don't invalidate the snapshot.
+            let caps = crate::hardware::hardware_capabilities(info.family);
+            let current = |value: Option<u32>| {
+                value.filter(|v| {
+                    caps.vrm_current_limits && (MIN_VRM_CURRENT_MA..=MAX_VRM_CURRENT_MA).contains(v)
+                })
+            };
+            let temperature = |value: Option<u32>| {
+                value.filter(|v| {
+                    caps.skin_temp_limits && (MIN_SKIN_TEMP_C..=MAX_SKIN_TEMP_C).contains(v)
+                })
+            };
+            p.vrm_current_ma = current(p.vrm_current_ma);
+            p.vrmmax_current_ma = current(p.vrmmax_current_ma);
+            p.vrmsoc_current_ma = current(p.vrmsoc_current_ma);
+            p.vrmsocmax_current_ma = current(p.vrmsocmax_current_ma);
+            p.apu_skin_temp_c =
+                temperature(p.apu_skin_temp_c).filter(|_| info.family != RyzenFamily::StrixPoint);
+            p.dgpu_skin_temp_c = temperature(p.dgpu_skin_temp_c);
+            p
+        })
+        .filter(|p| {
+            backend.family() == info.family
+                && p.stapm_limit_mw.is_some()
+                && p.fast_limit_mw.is_some()
+                && p.slow_limit_mw.is_some()
+                && validate_tuning_params(
+                    p,
+                    info,
+                    &Capabilities::default(),
+                    &UserConsent::default(),
+                )
                 .is_ok()
-    });
+        });
     let verified = actual.is_some();
     let tuning = actual.unwrap_or_else(|| {
         let baseline = Some(info.family.conservative_baseline_mw(&info.brand_name));
@@ -360,7 +513,10 @@ pub fn apply_safe_tuning(
                 TuningParamCommand::SlowLimitMw(_) => 1,
                 _ => 2,
             };
-            if (r.read)(&before).is_some_and(|v| r.value > v) {
+            if r.read
+                .and_then(|read| read(&before))
+                .is_some_and(|v| r.value > v)
+            {
                 rank
             } else {
                 3
@@ -404,7 +560,11 @@ pub fn apply_safe_tuning(
             }
             attempted = true;
             match backend.apply_param(r.cmd) {
-                Ok(()) => {}
+                Ok(()) => {
+                    if r.read.is_none() {
+                        entry.detail = Some("No PM readback for this setting".into());
+                    }
+                }
                 Err(e) => {
                     entry.status = rejection_status(&e);
                     entry.detail = Some(e.to_string());
@@ -429,7 +589,7 @@ pub fn apply_safe_tuning(
             Ok(actual) => {
                 for (r, e) in pending.iter().zip(&mut report.entries) {
                     if r.supported && r.consented {
-                        e.actual = (r.read)(&actual);
+                        e.actual = r.read.and_then(|read| read(&actual));
                     }
                     if e.status != NotVerified {
                         continue;
@@ -440,7 +600,7 @@ pub fn apply_safe_tuning(
                         } else {
                             ClampedByFirmware
                         };
-                    } else {
+                    } else if e.detail.is_none() {
                         e.detail = Some("No PM readback for this setting".into());
                     }
                 }
@@ -468,9 +628,11 @@ pub fn detect_sleep_reset(
         &Capabilities::default(),
         &UserConsent::default(),
     )?;
-    Ok(expected
-        .iter()
-        .any(|r| (r.read)(&actual).is_some_and(|v| !r.matches(v))))
+    Ok(expected.iter().any(|r| {
+        r.read
+            .and_then(|read| read(&actual))
+            .is_some_and(|v| !r.matches(v))
+    }))
 }
 
 pub fn restore_oem_settings(
@@ -486,6 +648,10 @@ pub fn restore_oem_settings(
     // Restore cannot authorize an undervolt or force a sampled iGPU frequency.
     params.co_all_core = caps.curve_optimizer_all_core.then_some(0);
     params.igpu_clock_mhz = None;
+    params.min_gfxclk_mhz = None;
+    params.max_gfxclk_mhz = None;
+    params.min_fclk_mhz = None;
+    params.max_fclk_mhz = None;
     let reset = UserConsent {
         curve_optimizer_accepted: true,
         igpu_clock_accepted: false,

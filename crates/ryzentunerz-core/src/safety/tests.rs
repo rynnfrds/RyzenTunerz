@@ -57,6 +57,16 @@ fn bounds_checked_before_any_write() {
     check!(slow_time_s, 1, 900);
     check!(stapm_time_s, 1, 900);
     check!(igpu_clock_mhz, 200, 3000);
+    check!(vrm_current_ma, MIN_VRM_CURRENT_MA, MAX_VRM_CURRENT_MA);
+    check!(vrmmax_current_ma, MIN_VRM_CURRENT_MA, MAX_VRM_CURRENT_MA);
+    check!(vrmsoc_current_ma, MIN_VRM_CURRENT_MA, MAX_VRM_CURRENT_MA);
+    check!(vrmsocmax_current_ma, MIN_VRM_CURRENT_MA, MAX_VRM_CURRENT_MA);
+    check!(apu_skin_temp_c, MIN_SKIN_TEMP_C, MAX_SKIN_TEMP_C);
+    check!(dgpu_skin_temp_c, MIN_SKIN_TEMP_C, MAX_SKIN_TEMP_C);
+    check!(min_gfxclk_mhz, MIN_GFXCLK_MHZ, MAX_GFXCLK_MHZ);
+    check!(max_gfxclk_mhz, MIN_GFXCLK_MHZ, MAX_GFXCLK_MHZ);
+    check!(min_fclk_mhz, MIN_FCLK_MHZ, MAX_FCLK_MHZ);
+    check!(max_fclk_mhz, MIN_FCLK_MHZ, MAX_FCLK_MHZ);
     check!(co_all_core, -30, 0);
     let mut b = MockHardwareBackend::new();
     let p = TuningParams {
@@ -272,4 +282,137 @@ fn rejects_partial_power_write_when_peer_readback_missing() {
         Err(SafetyError::UnverifiedHierarchy)
     ));
     assert!(b.applied_commands().is_empty());
+}
+
+#[test]
+fn clock_ranges_require_capability_and_consent_and_have_no_pm_readback() {
+    let p = TuningParams {
+        min_gfxclk_mhz: Some(400),
+        max_gfxclk_mhz: Some(1200),
+        min_fclk_mhz: Some(500),
+        max_fclk_mhz: Some(1000),
+        ..Default::default()
+    };
+    let mut b = MockHardwareBackend::new();
+    assert!(
+        apply(&mut b, &p)
+            .entries
+            .iter()
+            .all(|e| e.status == Unsupported)
+    );
+
+    let c = Capabilities {
+        igpu_clock_range: true,
+        fclk_clock_range: true,
+        ..caps()
+    };
+    let report =
+        apply_safe_tuning(&mut b, "test", &p, &info(), &c, &UserConsent::default()).unwrap();
+    assert!(report.entries.iter().all(|e| e.status == SkippedNoConsent));
+    assert!(b.applied_commands().is_empty());
+
+    let report = apply_safe_tuning(&mut b, "test", &p, &info(), &c, &accepted()).unwrap();
+    assert_eq!(
+        b.applied_commands(),
+        &[
+            MinGfxClkMhz(400),
+            MaxGfxClkMhz(1200),
+            MinFclkMhz(500),
+            MaxFclkMhz(1000)
+        ]
+    );
+    assert_eq!(report.entries.len(), 4);
+    for entry in report.entries {
+        assert_eq!(entry.status, NotVerified);
+        assert_eq!(entry.actual, None);
+        assert_eq!(
+            entry.detail.as_deref(),
+            Some("No PM readback for this setting")
+        );
+    }
+}
+
+#[test]
+fn checks_vrm_and_skin_capabilities_and_reports_firmware_readback() {
+    let mut b = MockHardwareBackend::new();
+    let p = TuningParams {
+        vrm_current_ma: Some(31_000),
+        vrmmax_current_ma: Some(40_000),
+        apu_skin_temp_c: Some(46),
+        dgpu_skin_temp_c: Some(50),
+        ..Default::default()
+    };
+    let report = apply_safe_tuning(
+        &mut b,
+        "test",
+        &p,
+        &info(),
+        &Capabilities::default(),
+        &accepted(),
+    )
+    .unwrap();
+    assert!(report.entries.iter().all(|e| e.status == Unsupported));
+    assert!(b.applied_commands().is_empty());
+
+    b.simulate_firmware_clamp_ma = Some(30_000);
+    let report = apply(&mut b, &p);
+    let check = |name, status, actual| {
+        let entry = report.entries.iter().find(|e| e.name == name).unwrap();
+        assert_eq!(entry.status, status);
+        assert_eq!(entry.actual, Some(actual));
+    };
+    check("vrm_current_ma", Applied, 30_000.);
+    check("vrmmax_current_ma", ClampedByFirmware, 30_000.);
+    check("apu_skin_temp_c", Applied, 46.);
+    check("dgpu_skin_temp_c", Applied, 50.);
+
+    b.next_write_error = Some(BackendError::SmuRejected);
+    let temperature = TuningParams {
+        apu_skin_temp_c: Some(60),
+        ..Default::default()
+    };
+    let report = apply(&mut b, &temperature);
+    assert_eq!(report.entries[0].status, RejectedByFirmware);
+    assert_eq!(report.entries[0].actual, Some(46.));
+    assert_eq!(report.firmware_rejections.len(), 1);
+}
+
+#[test]
+fn restore_skips_clock_ranges_and_uses_only_an_oem_power_hint() {
+    let mut b = MockHardwareBackend::new();
+    let mut oem = capture_oem_snapshot(&mut b, &info(), WindowsPowerConfig::default());
+    oem.tuning.min_gfxclk_mhz = Some(400);
+    oem.tuning.max_gfxclk_mhz = Some(1200);
+    oem.tuning.min_fclk_mhz = Some(500);
+    oem.tuning.max_fclk_mhz = Some(1000);
+    let c = Capabilities {
+        igpu_clock_range: true,
+        fclk_clock_range: true,
+        ..caps()
+    };
+    let report = restore_oem_settings(&mut b, &oem, &info(), &c).unwrap();
+    assert!(
+        report
+            .entries
+            .iter()
+            .all(|e| !e.name.ends_with("_mhz") && e.name != "cpu_boost_hint")
+    );
+    oem.tuning.cpu_boost_hint = Some(CpuPowerHint::PowerSaving);
+    restore_oem_settings(&mut b, &oem, &info(), &c).unwrap();
+    assert_eq!(b.applied_commands().last(), Some(&PowerSaving));
+}
+
+#[test]
+fn unusable_vrm_or_skin_values_do_not_invalidate_oem_snapshot() {
+    let mut b = MockHardwareBackend::new();
+    b.apply_param(VrmCurrentMa(33_000)).unwrap();
+    b.apply_param(VrmSocCurrentMa(0)).unwrap();
+    b.apply_param(ApuSkinTempC(44)).unwrap();
+    b.apply_param(DgpuSkinTempC(0)).unwrap();
+    let oem = capture_oem_snapshot(&mut b, &info(), WindowsPowerConfig::default());
+    assert!(oem.verified);
+    assert_eq!(oem.tuning.vrm_current_ma, Some(33_000));
+    assert_eq!(oem.tuning.vrmsoc_current_ma, None);
+    assert_eq!(oem.tuning.apu_skin_temp_c, Some(44));
+    assert_eq!(oem.tuning.dgpu_skin_temp_c, None);
 }
