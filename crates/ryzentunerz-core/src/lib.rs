@@ -5,6 +5,7 @@ pub mod core;
 pub mod events;
 pub mod hardware;
 pub mod monitoring;
+pub mod osd;
 pub mod power;
 pub mod profiles;
 pub mod safety;

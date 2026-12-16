@@ -705,6 +705,164 @@ pub enum ThemeMode {
     Light,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OsdCorner {
+    #[default]
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl OsdCorner {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::TopLeft => "Top left",
+            Self::TopRight => "Top right",
+            Self::BottomLeft => "Bottom left",
+            Self::BottomRight => "Bottom right",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OsdConfig {
+    pub enabled: bool,
+    pub corner: OsdCorner,
+    pub opacity_percent: u8,
+    pub refresh_ms: u32,
+    pub show_fps: bool,
+    pub show_frametime: bool,
+    pub show_cpu_temp: bool,
+    pub show_power: bool,
+    pub show_cpu_clock: bool,
+    pub show_cpu_usage: bool,
+    pub show_profile: bool,
+    pub show_power_source: bool,
+}
+
+impl Default for OsdConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            corner: OsdCorner::TopLeft,
+            opacity_percent: 85,
+            refresh_ms: 1000,
+            show_fps: true,
+            show_frametime: true,
+            show_cpu_temp: true,
+            show_power: true,
+            show_cpu_clock: true,
+            show_cpu_usage: true,
+            show_profile: true,
+            show_power_source: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct OsdMetrics {
+    pub profile_name: String,
+    pub cpu_temp_c: Option<f32>,
+    pub power_w: Option<f32>,
+    pub cpu_avg_mhz: Option<f32>,
+    pub cpu_peak_mhz: Option<f32>,
+    pub cpu_usage_percent: Option<f32>,
+    pub ac_online: bool,
+    pub battery_percent: Option<u8>,
+    pub foreground_pid: Option<u32>,
+    pub foreground_exe: Option<String>,
+    pub fps: Option<f32>,
+    pub frametime_ms: Option<f32>,
+    pub low_1pct_fps: Option<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OsdStatus {
+    pub active: bool,
+    pub etw_fps_active: bool,
+    pub etw_note: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PowerAutomationConfig {
+    pub auto_switch_enabled: bool,
+    pub ac_profile_id: Option<String>,
+    pub dc_profile_id: Option<String>,
+    pub low_battery_enabled: bool,
+    pub low_battery_threshold_percent: u8,
+    pub low_battery_profile_id: Option<String>,
+}
+
+impl Default for PowerAutomationConfig {
+    fn default() -> Self {
+        Self {
+            auto_switch_enabled: false,
+            ac_profile_id: Some("performance".to_string()),
+            dc_profile_id: Some("eco".to_string()),
+            low_battery_enabled: false,
+            low_battery_threshold_percent: 20,
+            low_battery_profile_id: Some("eco".to_string()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunningAppInfo {
+    pub pid: u32,
+    pub exe_name: String,
+    pub full_path: String,
+    pub window_title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HotkeyConfig {
+    pub enabled: bool,
+    pub tray_notifications_enabled: bool,
+    pub profile_eco: Option<String>,
+    pub profile_balanced: Option<String>,
+    pub profile_performance: Option<String>,
+    pub profile_gaming: Option<String>,
+    pub toggle_adaptive: Option<String>,
+    pub toggle_osd: Option<String>,
+}
+
+impl Default for HotkeyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            tray_notifications_enabled: true,
+            profile_eco: Some("Ctrl+Alt+1".to_string()),
+            profile_balanced: Some("Ctrl+Alt+2".to_string()),
+            profile_performance: Some("Ctrl+Alt+3".to_string()),
+            profile_gaming: Some("Ctrl+Alt+4".to_string()),
+            toggle_adaptive: Some("Ctrl+Alt+A".to_string()),
+            toggle_osd: Some("Ctrl+Alt+O".to_string()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WatchdogConfig {
+    pub enabled: bool,
+    pub interval_s: u32,
+}
+
+impl Default for WatchdogConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_s: 30,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct UserConsent {
@@ -725,6 +883,10 @@ pub struct RyzenTunerzConfig {
     pub active_profile_id: String,
     pub consent: UserConsent,
     pub adaptive: AdaptiveConfig,
+    pub osd: OsdConfig,
+    pub power_automation: PowerAutomationConfig,
+    pub hotkeys: HotkeyConfig,
+    pub watchdog: WatchdogConfig,
     pub profiles: Vec<Profile>,
     pub app_rules: Vec<AppRule>,
     pub oem_snapshot: Option<OemSnapshot>,
@@ -743,6 +905,10 @@ impl Default for RyzenTunerzConfig {
             active_profile_id: "oem_default".to_string(),
             consent: UserConsent::default(),
             adaptive: AdaptiveConfig::default(),
+            osd: OsdConfig::default(),
+            power_automation: PowerAutomationConfig::default(),
+            hotkeys: HotkeyConfig::default(),
+            watchdog: WatchdogConfig::default(),
             profiles: Vec::new(),
             app_rules: Vec::new(),
             oem_snapshot: None,
@@ -767,6 +933,7 @@ pub struct EventLogEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct CoreStatusSnapshot {
     pub version: String,
     pub is_mock: bool,
@@ -781,6 +948,31 @@ pub struct CoreStatusSnapshot {
     pub requested_vs_actual: Option<RequestedVsActual>,
     pub adaptive_state: AdaptiveState,
     pub telemetry: Option<TelemetrySnapshot>,
+    pub osd_status: OsdStatus,
     pub config: RyzenTunerzConfig,
     pub recent_events: Vec<EventLogEntry>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_v1_config_deserializes_with_new_defaults() {
+        let legacy_json = r#"{
+            "schema_version": 1,
+            "theme": "light",
+            "active_profile_id": "balanced"
+        }"#;
+        let cfg: RyzenTunerzConfig = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(cfg.theme, ThemeMode::Light);
+        assert_eq!(cfg.active_profile_id, "balanced");
+        assert!(!cfg.osd.enabled);
+        assert_eq!(cfg.osd.opacity_percent, 85);
+        assert!(!cfg.power_automation.auto_switch_enabled);
+        assert!(!cfg.hotkeys.enabled);
+        assert!(cfg.hotkeys.tray_notifications_enabled);
+        assert!(!cfg.watchdog.enabled);
+        assert_eq!(cfg.watchdog.interval_s, 30);
+    }
 }

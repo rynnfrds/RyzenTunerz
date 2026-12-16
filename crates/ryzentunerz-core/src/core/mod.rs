@@ -440,6 +440,7 @@ impl CoreApp {
             requested_vs_actual: self.requested_vs_actual.clone(),
             adaptive_state: self.adaptive_engine.state(),
             telemetry: self.latest_telemetry.clone(),
+            osd_status: ryzentunerz_common::OsdStatus::default(),
             config: self.config.clone(),
             recent_events: self.recent_events.iter().cloned().collect(),
         }
@@ -1564,6 +1565,20 @@ impl CoreApp {
                 self.save_config();
                 (IpcResponse::Status(Box::new(self.status_snapshot())), false)
             }
+            IpcRequest::SetOsdConfig { .. }
+            | IpcRequest::ToggleOsd
+            | IpcRequest::SetPowerAutomation { .. }
+            | IpcRequest::SetHotkeyConfig { .. }
+            | IpcRequest::SetWatchdogConfig { .. }
+            | IpcRequest::ListRunningApps
+            | IpcRequest::ExportFullConfigToml
+            | IpcRequest::ImportFullConfigToml { .. } => (
+                IpcResponse::Error {
+                    code: "not_implemented".into(),
+                    message: "Pending core feature integration.".into(),
+                },
+                false,
+            ),
             IpcRequest::Shutdown => (
                 IpcResponse::Ok {
                     message: "Core shutting down.".into(),

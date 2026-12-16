@@ -2,8 +2,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::types::{
-    AdaptiveConfig, AppRule, CoreStatusSnapshot, ProcessorBoostMode, Profile, TelemetrySnapshot,
-    ThemeMode, TuningParams, WindowsPowerConfig, WindowsPowerMode,
+    AdaptiveConfig, AppRule, CoreStatusSnapshot, HotkeyConfig, OsdConfig, PowerAutomationConfig,
+    ProcessorBoostMode, Profile, RunningAppInfo, TelemetrySnapshot, ThemeMode, TuningParams,
+    WatchdogConfig, WindowsPowerConfig, WindowsPowerMode,
 };
 
 /// Named pipe endpoint for `ryzentunerz-core` <-> `ryzentunerz-ui` local communication.
@@ -12,6 +13,15 @@ pub const PIPE_NAME: &str = r"\\.\pipe\RyzenTunerzIpc";
 pub const MOCK_PIPE_NAME: &str = r"\\.\pipe\RyzenTunerzIpcMock";
 /// Maximum serialized JSON-line IPC frame size enforced by both core and UI.
 pub const MAX_IPC_FRAME_BYTES: usize = 2 * 1024 * 1024;
+
+/// Returns the Win32 Local named event used to signal a clean daemon shutdown for `pipe_name`.
+pub fn shutdown_event_name(pipe_name: &str) -> String {
+    let suffix: String = pipe_name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    format!("Local\\RyzenTunerzShutdown_{suffix}")
+}
 
 #[derive(Debug, Error)]
 pub enum IpcCodecError {
@@ -98,6 +108,24 @@ pub enum IpcRequest {
         ryzenadj_dll_path: Option<String>,
         ryzenadj_cli_path: Option<String>,
     },
+    SetOsdConfig {
+        config: OsdConfig,
+    },
+    ToggleOsd,
+    SetPowerAutomation {
+        config: PowerAutomationConfig,
+    },
+    SetHotkeyConfig {
+        config: HotkeyConfig,
+    },
+    SetWatchdogConfig {
+        config: WatchdogConfig,
+    },
+    ListRunningApps,
+    ExportFullConfigToml,
+    ImportFullConfigToml {
+        toml_content: String,
+    },
     Shutdown,
 }
 
@@ -110,6 +138,13 @@ pub enum IpcResponse {
         profile_name: String,
         toml_content: String,
     },
+    RunningApps {
+        apps: Vec<RunningAppInfo>,
+    },
+    ExportedConfigToml {
+        toml_content: String,
+    },
+    Shutdown,
     Ok {
         message: String,
     },
@@ -117,4 +152,70 @@ pub enum IpcResponse {
         code: String,
         message: String,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shutdown_event_name_is_sanitized() {
+        assert_eq!(
+            shutdown_event_name(PIPE_NAME),
+            "Local\\RyzenTunerzShutdown_____pipe_RyzenTunerzIpc"
+        );
+        assert_eq!(
+            shutdown_event_name(MOCK_PIPE_NAME),
+            "Local\\RyzenTunerzShutdown_____pipe_RyzenTunerzIpcMock"
+        );
+    }
+
+    #[test]
+    fn new_ipc_variants_round_trip() {
+        let requests = [
+            IpcRequest::SetOsdConfig {
+                config: OsdConfig::default(),
+            },
+            IpcRequest::ToggleOsd,
+            IpcRequest::SetPowerAutomation {
+                config: PowerAutomationConfig::default(),
+            },
+            IpcRequest::SetHotkeyConfig {
+                config: HotkeyConfig::default(),
+            },
+            IpcRequest::SetWatchdogConfig {
+                config: WatchdogConfig::default(),
+            },
+            IpcRequest::ListRunningApps,
+            IpcRequest::ExportFullConfigToml,
+            IpcRequest::ImportFullConfigToml {
+                toml_content: "schema_version = 1".into(),
+            },
+        ];
+        for req in requests {
+            let encoded = encode_json_line(&req).unwrap();
+            let decoded: IpcRequest = decode_json_line(&encoded).unwrap();
+            assert_eq!(decoded, req);
+        }
+
+        let responses = [
+            IpcResponse::RunningApps {
+                apps: vec![RunningAppInfo {
+                    pid: 4242,
+                    exe_name: "game.exe".into(),
+                    full_path: r"C:\Games\game.exe".into(),
+                    window_title: "Game".into(),
+                }],
+            },
+            IpcResponse::ExportedConfigToml {
+                toml_content: "schema_version = 1".into(),
+            },
+            IpcResponse::Shutdown,
+        ];
+        for resp in responses {
+            let encoded = encode_json_line(&resp).unwrap();
+            let decoded: IpcResponse = decode_json_line(&encoded).unwrap();
+            assert_eq!(decoded, resp);
+        }
+    }
 }

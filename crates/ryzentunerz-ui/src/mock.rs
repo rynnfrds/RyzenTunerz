@@ -380,6 +380,16 @@ impl MockUiBackend {
                 c.ryzenadj_cli_path = ryzenadj_cli_path;
                 "Settings saved"
             }
+            SetOsdConfig { .. }
+            | ToggleOsd
+            | SetPowerAutomation { .. }
+            | SetHotkeyConfig { .. }
+            | SetWatchdogConfig { .. }
+            | ListRunningApps
+            | ExportFullConfigToml
+            | ImportFullConfigToml { .. } => {
+                return Err("Not yet implemented in mock".into());
+            }
             Shutdown => {
                 self.stopped = true;
                 "Mock core stopped"

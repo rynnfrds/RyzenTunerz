@@ -342,6 +342,11 @@ impl App {
                         });
                     }
                 }
+                Ok(
+                    IpcResponse::RunningApps { .. }
+                    | IpcResponse::ExportedConfigToml { .. }
+                    | IpcResponse::Shutdown,
+                ) => {}
             }
         }
     }
