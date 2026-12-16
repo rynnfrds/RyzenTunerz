@@ -1,3 +1,4 @@
+mod app_boost;
 pub mod ipc_server;
 
 use crate::{
@@ -205,6 +206,12 @@ enum LastAppliedSource {
     AdHoc(TuningParams, WindowsPowerConfig),
 }
 
+struct AppRuleTarget {
+    pid: u32,
+    exe_name: String,
+    full_path: String,
+}
+
 pub struct CoreApp {
     is_mock: bool,
     persist_config: bool,
@@ -223,6 +230,8 @@ pub struct CoreApp {
     automation_ac_online: bool,
     low_battery_triggered: bool,
     active_app_override: Option<ActiveAppOverride>,
+    app_boost: app_boost::AppBoost,
+    app_rule_target: Option<AppRuleTarget>,
     osd: OsdController,
     osd_window_allowed: bool,
     foreground_pid: Option<u32>,
@@ -407,6 +416,8 @@ impl CoreApp {
             adaptive_engine: AdaptiveEngine::new(),
             low_battery_triggered: false,
             active_app_override: None,
+            app_boost: app_boost::AppBoost::default(),
+            app_rule_target: None,
             osd: OsdController::new(),
             osd_window_allowed: false,
             foreground_pid: None,
@@ -760,6 +771,7 @@ impl CoreApp {
     }
 
     pub fn restore_oem_internal(&mut self) -> Result<RequestedVsActual, String> {
+        self.release_app_boost();
         let oem = self
             .config
             .oem_snapshot
@@ -886,9 +898,9 @@ impl CoreApp {
                 exe_name,
                 full_path,
             } => {
-                self.foreground_pid = Some(pid);
+                self.foreground_pid = (pid != 0).then_some(pid);
                 self.foreground_exe = (!exe_name.is_empty()).then(|| exe_name.clone());
-                self.handle_foreground_app_changed(&exe_name, &full_path);
+                self.handle_foreground_app_changed(pid, &exe_name, &full_path);
             }
         }
     }
@@ -926,7 +938,7 @@ impl CoreApp {
         };
 
         let (id, name) = (profile.id.clone(), profile.name.clone());
-        let previous_override = self.active_app_override.take();
+        let previous_override = self.take_app_override();
         match self.apply_profile_internal(&id, false) {
             Ok(_) => {
                 self.low_battery_triggered = true;
@@ -937,6 +949,14 @@ impl CoreApp {
             }
             Err(err) => {
                 self.active_app_override = previous_override;
+                if let Some(rule) = self.foreground_app_rule()
+                    && self
+                        .active_app_override
+                        .as_ref()
+                        .is_some_and(|active| active.rule_id == rule.id)
+                {
+                    self.apply_app_boost(&rule);
+                }
                 self.push_event(EventSeverity::Warning, "power_automation", err);
                 false
             }
@@ -972,24 +992,84 @@ impl CoreApp {
         }
     }
 
-    pub fn handle_foreground_app_changed(&mut self, exe_name: &str, full_path: &str) {
-        let matched = events::match_app_rule(&self.config.app_rules, exe_name, full_path).cloned();
+    fn foreground_app_rule(&self) -> Option<AppRule> {
+        let target = self.app_rule_target.as_ref()?;
+        events::match_app_rule(&self.config.app_rules, &target.exe_name, &target.full_path).cloned()
+    }
+
+    fn apply_app_boost(&mut self, rule: &AppRule) {
+        let Some(target) = &self.app_rule_target else {
+            return;
+        };
+        let result = self.app_boost.apply(target.pid, &rule.boost);
+        if let Some(active) = &mut self.active_app_override {
+            active.boost_applied = result.changed;
+        }
+        if result.changed {
+            self.push_event(
+                EventSeverity::Info,
+                "app_boost",
+                format!("Applied per-app boost for '{}'", rule.name),
+            );
+        }
+        for warning in result.warnings {
+            self.push_event(EventSeverity::Warning, "app_boost", warning);
+        }
+    }
+
+    fn release_app_boost(&mut self) {
+        let result = self.app_boost.release();
+        if let Some(active) = &mut self.active_app_override {
+            active.boost_applied = false;
+        }
+        if result.changed && result.warnings.is_empty() {
+            self.push_event(EventSeverity::Info, "app_boost", "Released per-app boost");
+        }
+        for warning in result.warnings {
+            self.push_event(
+                EventSeverity::Warning,
+                "app_boost",
+                format!("Boost restore: {warning}"),
+            );
+        }
+    }
+
+    fn take_app_override(&mut self) -> Option<ActiveAppOverride> {
+        self.release_app_boost();
+        self.active_app_override.take()
+    }
+
+    pub fn handle_foreground_app_changed(&mut self, pid: u32, exe_name: &str, full_path: &str) {
+        let same_pid = self
+            .app_rule_target
+            .as_ref()
+            .is_some_and(|target| target.pid == pid);
+        self.app_rule_target = (pid != 0 && pid != std::process::id()).then(|| AppRuleTarget {
+            pid,
+            exe_name: exe_name.to_string(),
+            full_path: full_path.to_string(),
+        });
+        let matched = self.foreground_app_rule().filter(|rule| {
+            profiles::find_profile(&self.config.profiles, &rule.profile_id).is_some()
+        });
         match matched {
             Some(rule) => {
-                if profiles::find_profile(&self.config.profiles, &rule.profile_id).is_none() {
-                    return;
-                }
                 if self
                     .active_app_override
                     .as_ref()
                     .is_some_and(|o| o.rule_id == rule.id && o.profile_id == rule.profile_id)
                 {
+                    if !same_pid {
+                        self.release_app_boost();
+                        self.apply_app_boost(&rule);
+                    }
                     return;
                 }
                 let previous = self.active_app_override.as_ref().map_or_else(
                     || self.config.active_profile_id.clone(),
                     |o| o.previous_profile_id.clone(),
                 );
+                self.release_app_boost();
                 match self.apply_profile_internal(&rule.profile_id, true) {
                     Ok(_) => {
                         self.active_app_override = Some(ActiveAppOverride {
@@ -1000,6 +1080,7 @@ impl CoreApp {
                             previous_profile_id: previous,
                             boost_applied: false,
                         });
+                        self.apply_app_boost(&rule);
                         self.push_event(
                             EventSeverity::Info,
                             "app_profile",
@@ -1020,7 +1101,7 @@ impl CoreApp {
                 }
             }
             None => {
-                if let Some(prev_override) = self.active_app_override.take() {
+                if let Some(prev_override) = self.take_app_override() {
                     let restore_id = prev_override.previous_profile_id;
                     self.push_event(
                         EventSeverity::Info,
@@ -1238,7 +1319,7 @@ impl CoreApp {
     pub fn handle_tray_command(&mut self, cmd: TrayCommand) -> bool {
         match cmd {
             TrayCommand::SelectProfile(profile_id) => {
-                self.active_app_override = None;
+                self.take_app_override();
                 match self.apply_profile_internal(&profile_id, false) {
                     Ok(_) => {
                         let profile = profiles::find_profile(&self.config.profiles, &profile_id)
@@ -1424,7 +1505,7 @@ impl CoreApp {
             self.reload_backend();
         }
         self.low_battery_triggered = false;
-        self.active_app_override = None;
+        self.take_app_override();
         self.adaptive_engine.reset();
         self.last_applied_source = None;
         self.last_verified_limits = None;
@@ -1463,7 +1544,7 @@ impl CoreApp {
                 )
             }
             IpcRequest::ApplyProfile { profile_id } => {
-                self.active_app_override = None;
+                self.take_app_override();
                 match self.apply_profile_internal(&profile_id, false) {
                     Ok(_) => (IpcResponse::Status(Box::new(self.status_snapshot())), false),
                     Err(message) => (
@@ -1520,7 +1601,7 @@ impl CoreApp {
                             .as_ref()
                             .is_some_and(|o| o.profile_id == profile_id)
                         {
-                            self.active_app_override = None;
+                            self.take_app_override();
                             let target = self.config.active_profile_id.clone();
                             let _ = self.apply_profile_internal(&target, false);
                         } else if was_active {
@@ -1708,8 +1789,6 @@ impl CoreApp {
                     rule.id = format!("rule_{}", now_unix_ms());
                 }
                 let rule_id = rule.id.clone();
-                let rule_enabled = rule.enabled;
-                let rule_profile_id = rule.profile_id.clone();
                 if let Some(existing) = self.config.app_rules.iter_mut().find(|r| r.id == rule_id) {
                     *existing = rule;
                 } else {
@@ -1720,22 +1799,19 @@ impl CoreApp {
                     .as_ref()
                     .is_some_and(|o| o.rule_id == rule_id)
                 {
-                    if !rule_enabled {
-                        if let Some(ov) = self.active_app_override.take() {
-                            let _ = self.apply_profile_internal(&ov.previous_profile_id, true);
-                        }
-                    } else if self
-                        .active_app_override
-                        .as_ref()
-                        .is_some_and(|o| o.profile_id != rule_profile_id)
+                    self.release_app_boost();
+                    let matched = self.foreground_app_rule().filter(|rule| rule.id == rule_id);
+                    if let Some(rule) = matched
+                        && (self.effective_profile_id() == rule.profile_id
+                            || self.apply_profile_internal(&rule.profile_id, true).is_ok())
                     {
-                        if self.apply_profile_internal(&rule_profile_id, true).is_ok() {
-                            if let Some(ov) = &mut self.active_app_override {
-                                ov.profile_id = rule_profile_id;
-                            }
-                        } else if let Some(ov) = self.active_app_override.take() {
-                            let _ = self.apply_profile_internal(&ov.previous_profile_id, true);
+                        if let Some(active) = &mut self.active_app_override {
+                            active.profile_id = rule.profile_id.clone();
+                            active.rule_name = rule.name.clone();
                         }
+                        self.apply_app_boost(&rule);
+                    } else if let Some(ov) = self.active_app_override.take() {
+                        let _ = self.apply_profile_internal(&ov.previous_profile_id, true);
                     }
                     self.sync_tray();
                 }
@@ -1758,9 +1834,10 @@ impl CoreApp {
                     .active_app_override
                     .as_ref()
                     .is_some_and(|o| o.rule_id == rule_id)
-                    && let Some(ov) = self.active_app_override.take()
+                    && let Some(ov) = self.take_app_override()
                 {
                     let _ = self.apply_profile_internal(&ov.previous_profile_id, true);
+                    self.sync_tray();
                 }
                 self.save_config();
                 (IpcResponse::Status(Box::new(self.status_snapshot())), false)
@@ -2052,6 +2129,9 @@ fn run_daemon_with_options(
     let shutdown_event = ShutdownEvent::create(pipe_name)?;
 
     let mut app = CoreApp::new(is_mock, explicit_config)?;
+    if !is_mock {
+        app.app_boost = app_boost::AppBoost::win32();
+    }
     let (core_tx, core_rx) = mpsc::channel::<CoreMsg>();
 
     let (tray_cmd_tx, tray_cmd_rx) = mpsc::channel();
@@ -2185,6 +2265,7 @@ fn run_daemon_with_options(
         }
     }
 
+    app.release_app_boost();
     unsafe { SetEvent(shutdown_event.0) };
     app.shutdown_osd();
     ipc_server.shutdown();

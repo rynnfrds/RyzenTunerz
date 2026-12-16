@@ -1,4 +1,5 @@
 use super::*;
+use ryzentunerz_common::AppProcessPriority;
 
 #[derive(Default)]
 pub(super) struct RunningAppPicker {
@@ -217,6 +218,39 @@ impl Workspace {
                 );
                 ui.checkbox(&mut rule.enabled, "Use this rule");
                 ui.end_row();
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.strong("Temporary boost (while app is focused)");
+                info_tip(
+                    ui,
+                    "RyzenTunerz uses Win32 APIs to adjust process priority and Windows core parking, and to request a 1 ms timer period from the daemon. No DLL injection is required. The boost ends when the app loses focus or exits.",
+                );
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Process priority");
+                    egui::ComboBox::from_id_salt("app process priority")
+                        .selected_text(rule.boost.process_priority.display_name())
+                        .show_ui(ui, |ui| {
+                            for priority in [
+                                AppProcessPriority::Unchanged,
+                                AppProcessPriority::AboveNormal,
+                                AppProcessPriority::High,
+                            ] {
+                                ui.selectable_value(
+                                    &mut rule.boost.process_priority,
+                                    priority,
+                                    priority.display_name(),
+                                );
+                            }
+                        });
+                });
+                ui.checkbox(&mut rule.boost.disable_core_parking, "Disable core parking");
+                ui.checkbox(
+                    &mut rule.boost.high_precision_timer,
+                    "High-precision timer (1 ms)",
+                );
             });
             let valid = !rule.name.trim().is_empty()
                 && !rule.exe_pattern.trim().is_empty()

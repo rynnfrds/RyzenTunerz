@@ -774,7 +774,7 @@ fn power_automation_switches_base_profile_without_interrupting_app_override() {
         },
     });
     assert!(matches!(response, IpcResponse::Status(_)));
-    app.handle_foreground_app_changed("game.exe", r"C:\Games\game.exe");
+    app.handle_foreground_app_changed(42, "game.exe", r"C:\Games\game.exe");
     assert_eq!(app.effective_profile_id(), "gaming");
     let applied = hw.lock().unwrap().applied_commands().len();
 
@@ -792,7 +792,7 @@ fn power_automation_switches_base_profile_without_interrupting_app_override() {
         "performance"
     );
 
-    app.handle_foreground_app_changed("notepad.exe", r"C:\Windows\notepad.exe");
+    app.handle_foreground_app_changed(43, "notepad.exe", r"C:\Windows\notepad.exe");
     assert_eq!(app.effective_profile_id(), "performance");
     assert!(app.active_app_override().is_none());
 }
@@ -815,7 +815,7 @@ fn low_battery_automation_overrides_app_and_rearms_at_five_points_or_on_ac() {
         },
     });
     assert!(matches!(response, IpcResponse::Status(_)));
-    app.handle_foreground_app_changed("game.exe", r"C:\Games\game.exe");
+    app.handle_foreground_app_changed(42, "game.exe", r"C:\Games\game.exe");
     assert!(app.active_app_override().is_some());
 
     app.handle_ipc_request(IpcRequest::SetPowerAutomation {
