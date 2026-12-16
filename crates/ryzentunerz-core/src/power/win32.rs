@@ -278,6 +278,7 @@ impl PowerProvider for Win32PowerProvider {
             ac_max_state: percentage(&plan, true, &MAX),
             dc_min_state: percentage(&plan, false, &MIN),
             dc_max_state: percentage(&plan, false, &MAX),
+            ..Default::default()
         })
     }
 

@@ -107,9 +107,13 @@ impl MockUiBackend {
                 boost_mode: p.ac_boost_mode,
                 min_processor_state: p.ac_min_state,
                 max_processor_state: p.ac_max_state,
+                max_freq_mhz: p.ac_max_freq_mhz,
+                min_parked_cores_pct: p.ac_min_parked_cores_pct,
                 dc_boost_mode: p.dc_boost_mode,
                 dc_min_processor_state: p.dc_min_state,
                 dc_max_processor_state: p.dc_max_state,
+                dc_max_freq_mhz: p.dc_max_freq_mhz,
+                dc_min_parked_cores_pct: p.dc_min_parked_cores_pct,
             },
         });
         self.state.config.profiles[0].tuning = self.tuning.clone();
@@ -308,6 +312,8 @@ impl MockUiBackend {
                 boost_mode,
                 min_state,
                 max_state,
+                max_freq_mhz: _,
+                min_parked_cores_pct: _,
             } => {
                 let p = &mut s.power;
                 let (boost, min, max) = if ac {

@@ -183,6 +183,7 @@ pub fn hardware_capabilities(family: RyzenFamily) -> Capabilities {
         windows_power_plan: true,
         windows_power_mode: true,
         notes: Vec::new(),
+        ..Default::default()
     };
     if !supported {
         caps.notes

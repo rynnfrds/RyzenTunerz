@@ -304,6 +304,7 @@ fn integration_per_app_priority_override_and_restore() {
             profile_id: "performance".into(),
             priority: 5,
             enabled: true,
+            ..Default::default()
         },
     });
     app.handle_ipc_request(IpcRequest::UpsertAppRule {
@@ -315,6 +316,7 @@ fn integration_per_app_priority_override_and_restore() {
             profile_id: "gaming".into(),
             priority: 50,
             enabled: true,
+            ..Default::default()
         },
     });
 
@@ -613,12 +615,16 @@ fn integration_oem_restore_preserves_separate_ac_and_dc_settings() {
         boost_mode: Some(ProcessorBoostMode::Disabled),
         min_state: Some(50),
         max_state: Some(80),
+        max_freq_mhz: None,
+        min_parked_cores_pct: None,
     });
     app.handle_ipc_request(IpcRequest::SetProcessorPowerSettings {
         ac: false,
         boost_mode: Some(ProcessorBoostMode::Aggressive),
         min_state: Some(25),
         max_state: Some(100),
+        max_freq_mhz: None,
+        min_parked_cores_pct: None,
     });
     pw.lock().unwrap().set_ac_online(false);
 

@@ -10,6 +10,20 @@ pub const MIN_IGPU_CLOCK_MHZ: u32 = 200;
 pub const MAX_IGPU_CLOCK_MHZ: u32 = 3_000;
 pub const MIN_CO_ALL_CORE: i32 = -30;
 pub const MAX_CO_ALL_CORE: i32 = 0;
+pub const MIN_VRM_CURRENT_MA: u32 = 5_000;
+pub const MAX_VRM_CURRENT_MA: u32 = 200_000;
+pub const MIN_SKIN_TEMP_C: u32 = 30;
+pub const MAX_SKIN_TEMP_C: u32 = 95;
+pub const MIN_GFXCLK_MHZ: u32 = MIN_IGPU_CLOCK_MHZ;
+pub const MAX_GFXCLK_MHZ: u32 = MAX_IGPU_CLOCK_MHZ;
+pub const MIN_FCLK_MHZ: u32 = 400;
+pub const MAX_FCLK_MHZ: u32 = 3_000;
+/// Non-zero `PROCFREQMAX` cap bounds in MHz (`0` disables the frequency cap).
+pub const MIN_CPU_MAX_FREQ_MHZ: u32 = 800;
+pub const MAX_CPU_MAX_FREQ_MHZ: u32 = 6_000;
+/// `CPMINCORES` percentage of logical cores kept unparked (`100` disables core parking).
+pub const MIN_CORE_PARKING_PCT: u8 = 0;
+pub const MAX_CORE_PARKING_PCT: u8 = 100;
 
 /// Supported AMD Ryzen Mobile processor families matching FlyGoat RyzenAdj `enum ryzen_family`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -222,6 +236,7 @@ impl Default for HardwareInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct Capabilities {
     pub stapm_limit: bool,
     pub fast_limit: bool,
@@ -231,6 +246,10 @@ pub struct Capabilities {
     pub slow_time: bool,
     pub cpu_boost_mode: bool,
     pub igpu_clock: bool,
+    pub vrm_current_limits: bool,
+    pub skin_temp_limits: bool,
+    pub igpu_clock_range: bool,
+    pub fclk_clock_range: bool,
     pub curve_optimizer_all_core: bool,
     pub curve_optimizer_per_core: bool,
     pub pm_table_telemetry: bool,
@@ -384,12 +403,21 @@ pub struct WindowsPowerConfig {
     pub boost_mode: Option<ProcessorBoostMode>,
     pub min_processor_state: Option<u8>,
     pub max_processor_state: Option<u8>,
+    /// `PROCFREQMAX` cap on AC (`0` = unlimited, `800..=6000` MHz).
+    pub max_freq_mhz: Option<u32>,
+    /// `CPMINCORES` percentage on AC (`0..=100`, `100` = core parking disabled).
+    pub min_parked_cores_pct: Option<u8>,
     pub dc_boost_mode: Option<ProcessorBoostMode>,
     pub dc_min_processor_state: Option<u8>,
     pub dc_max_processor_state: Option<u8>,
+    /// `PROCFREQMAX` cap on DC (`0` = unlimited, `800..=6000` MHz).
+    pub dc_max_freq_mhz: Option<u32>,
+    /// `CPMINCORES` percentage on DC (`0..=100`, `100` = core parking disabled).
+    pub dc_min_parked_cores_pct: Option<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PowerState {
     pub active_plan_guid: String,
     pub active_plan_name: String,
@@ -405,6 +433,10 @@ pub struct PowerState {
     pub ac_max_state: Option<u8>,
     pub dc_min_state: Option<u8>,
     pub dc_max_state: Option<u8>,
+    pub ac_max_freq_mhz: Option<u32>,
+    pub dc_max_freq_mhz: Option<u32>,
+    pub ac_min_parked_cores_pct: Option<u8>,
+    pub dc_min_parked_cores_pct: Option<u8>,
 }
 
 impl Default for PowerState {
@@ -424,6 +456,10 @@ impl Default for PowerState {
             ac_max_state: None,
             dc_min_state: None,
             dc_max_state: None,
+            ac_max_freq_mhz: None,
+            dc_max_freq_mhz: None,
+            ac_min_parked_cores_pct: None,
+            dc_min_parked_cores_pct: None,
         }
     }
 }
@@ -433,6 +469,16 @@ impl Default for PowerState {
 pub enum CpuPowerHint {
     PowerSaving,
     MaxPerformance,
+}
+
+impl CpuPowerHint {
+    /// Human-friendly label shown in tuning selectors and reports.
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::PowerSaving => "Power Saving",
+            Self::MaxPerformance => "Max Performance",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -447,6 +493,16 @@ pub struct TuningParams {
     pub igpu_clock_mhz: Option<u32>,
     pub co_all_core: Option<i32>,
     pub cpu_boost_hint: Option<CpuPowerHint>,
+    pub vrm_current_ma: Option<u32>,
+    pub vrmmax_current_ma: Option<u32>,
+    pub vrmsoc_current_ma: Option<u32>,
+    pub vrmsocmax_current_ma: Option<u32>,
+    pub apu_skin_temp_c: Option<u32>,
+    pub dgpu_skin_temp_c: Option<u32>,
+    pub min_gfxclk_mhz: Option<u32>,
+    pub max_gfxclk_mhz: Option<u32>,
+    pub min_fclk_mhz: Option<u32>,
+    pub max_fclk_mhz: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -629,6 +685,45 @@ pub struct AdaptiveState {
     pub recent_decisions: Vec<AdaptiveDecisionEntry>,
 }
 
+/// Windows scheduling priority boost applied only while a matching foreground app owns focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AppProcessPriority {
+    #[default]
+    Unchanged,
+    AboveNormal,
+    High,
+}
+
+impl AppProcessPriority {
+    /// Human-friendly label shown in application rule selectors.
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Unchanged => "Unchanged",
+            Self::AboveNormal => "Above Normal",
+            Self::High => "High",
+        }
+    }
+}
+
+/// Zero-injection per-app Windows boost options active only while the matched window is focused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AppBoostOptions {
+    pub process_priority: AppProcessPriority,
+    pub disable_core_parking: bool,
+    pub high_precision_timer: bool,
+}
+
+impl AppBoostOptions {
+    /// Returns `true` when at least one temporary boost option is enabled.
+    pub fn any_enabled(&self) -> bool {
+        self.process_priority != AppProcessPriority::Unchanged
+            || self.disable_core_parking
+            || self.high_precision_timer
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppRule {
@@ -639,6 +734,7 @@ pub struct AppRule {
     pub profile_id: String,
     pub priority: i32,
     pub enabled: bool,
+    pub boost: AppBoostOptions,
 }
 
 impl Default for AppRule {
@@ -651,17 +747,20 @@ impl Default for AppRule {
             profile_id: "gaming".to_string(),
             priority: 10,
             enabled: true,
+            boost: AppBoostOptions::default(),
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct ActiveAppOverride {
     pub rule_id: String,
     pub rule_name: String,
     pub exe_name: String,
     pub profile_id: String,
     pub previous_profile_id: String,
+    pub boost_applied: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1002,5 +1101,40 @@ mod tests {
         assert!(cfg.hotkeys.tray_notifications_enabled);
         assert!(!cfg.watchdog.enabled);
         assert_eq!(cfg.watchdog.interval_s, 30);
+    }
+
+    #[test]
+    fn performance_pack_structs_are_backward_compatible() {
+        let caps: Capabilities = serde_json::from_str(r#"{"stapm_limit":true}"#).unwrap();
+        assert!(caps.stapm_limit);
+        assert!(!caps.vrm_current_limits);
+        assert!(!caps.skin_temp_limits);
+        assert!(!caps.igpu_clock_range);
+        assert!(!caps.fclk_clock_range);
+
+        let win: WindowsPowerConfig = serde_json::from_str(r#"{"min_processor_state":5}"#).unwrap();
+        assert_eq!(win.min_processor_state, Some(5));
+        assert_eq!(win.max_freq_mhz, None);
+        assert_eq!(win.min_parked_cores_pct, None);
+
+        let pstate: PowerState = serde_json::from_str(r#"{"ac_online":false}"#).unwrap();
+        assert!(!pstate.ac_online);
+        assert_eq!(pstate.ac_max_freq_mhz, None);
+        assert_eq!(pstate.dc_min_parked_cores_pct, None);
+
+        let tuning: TuningParams = serde_json::from_str(r#"{"stapm_limit_mw":35000}"#).unwrap();
+        assert_eq!(tuning.stapm_limit_mw, Some(35_000));
+        assert_eq!(tuning.vrm_current_ma, None);
+        assert_eq!(tuning.max_fclk_mhz, None);
+
+        let rule: AppRule = serde_json::from_str(
+            r#"{"id":"g1","name":"Game","exe_pattern":"game.exe","profile_id":"gaming"}"#,
+        )
+        .unwrap();
+        assert!(!rule.boost.any_enabled());
+        assert_eq!(rule.boost.process_priority, AppProcessPriority::Unchanged);
+
+        let ov: ActiveAppOverride = serde_json::from_str(r#"{"rule_id":"g1"}"#).unwrap();
+        assert!(!ov.boost_applied);
     }
 }

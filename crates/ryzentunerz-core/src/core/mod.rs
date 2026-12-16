@@ -59,7 +59,7 @@ pub enum CoreError {
 enum CoreMsg {
     Tray(TrayCommand),
     System(SystemEvent),
-    Ipc(IpcEnvelope),
+    Ipc(Box<IpcEnvelope>),
 }
 
 struct SingleInstanceGuard(HANDLE);
@@ -144,9 +144,13 @@ fn current_windows_power_from_state(state: &PowerState) -> WindowsPowerConfig {
         boost_mode: state.ac_boost_mode,
         min_processor_state: state.ac_min_state,
         max_processor_state: state.ac_max_state,
+        max_freq_mhz: state.ac_max_freq_mhz,
+        min_parked_cores_pct: state.ac_min_parked_cores_pct,
         dc_boost_mode: state.dc_boost_mode,
         dc_min_processor_state: state.dc_min_state,
         dc_max_processor_state: state.dc_max_state,
+        dc_max_freq_mhz: state.dc_max_freq_mhz,
+        dc_min_parked_cores_pct: state.dc_min_parked_cores_pct,
     }
 }
 
@@ -994,6 +998,7 @@ impl CoreApp {
                             exe_name: exe_name.to_string(),
                             profile_id: rule.profile_id.clone(),
                             previous_profile_id: previous,
+                            boost_applied: false,
                         });
                         self.push_event(
                             EventSeverity::Info,
@@ -1649,6 +1654,8 @@ impl CoreApp {
                 boost_mode,
                 min_state,
                 max_state,
+                max_freq_mhz: _,
+                min_parked_cores_pct: _,
             } => match self
                 .power
                 .set_processor_settings(ac, boost_mode, min_state, max_state)
@@ -2070,7 +2077,9 @@ fn run_daemon_with_options(
         core_tx.clone(),
         CoreMsg::System,
     );
-    let _ipc_relay = spawn_relay("RyzenTunerz IPC relay", ipc_rx, core_tx, CoreMsg::Ipc);
+    let _ipc_relay = spawn_relay("RyzenTunerz IPC relay", ipc_rx, core_tx, |env| {
+        CoreMsg::Ipc(Box::new(env))
+    });
 
     app.evaluate_power_automation();
     app.set_osd_window_allowed(true);

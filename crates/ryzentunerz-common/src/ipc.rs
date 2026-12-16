@@ -84,6 +84,10 @@ pub enum IpcRequest {
         boost_mode: Option<ProcessorBoostMode>,
         min_state: Option<u8>,
         max_state: Option<u8>,
+        #[serde(default)]
+        max_freq_mhz: Option<u32>,
+        #[serde(default)]
+        min_parked_cores_pct: Option<u8>,
     },
     SetAdaptiveConfig {
         config: AdaptiveConfig,
@@ -191,12 +195,36 @@ mod tests {
             IpcRequest::ImportFullConfigToml {
                 toml_content: "schema_version = 1".into(),
             },
+            IpcRequest::SetProcessorPowerSettings {
+                ac: true,
+                boost_mode: Some(ProcessorBoostMode::EfficientAggressive),
+                min_state: Some(5),
+                max_state: Some(100),
+                max_freq_mhz: Some(4_200),
+                min_parked_cores_pct: Some(100),
+            },
         ];
         for req in requests {
             let encoded = encode_json_line(&req).unwrap();
             let decoded: IpcRequest = decode_json_line(&encoded).unwrap();
             assert_eq!(decoded, req);
         }
+
+        let legacy_proc: IpcRequest = decode_json_line(
+            r#"{"cmd":"set_processor_power_settings","ac":false,"boost_mode":null,"min_state":5,"max_state":80}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_proc,
+            IpcRequest::SetProcessorPowerSettings {
+                ac: false,
+                boost_mode: None,
+                min_state: Some(5),
+                max_state: Some(80),
+                max_freq_mhz: None,
+                min_parked_cores_pct: None,
+            }
+        );
 
         let responses = [
             IpcResponse::RunningApps {

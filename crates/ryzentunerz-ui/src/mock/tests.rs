@@ -131,6 +131,8 @@ fn restore_uses_captured_power_and_tuning() {
             boost_mode: Some(ProcessorBoostMode::Disabled),
             min_state: Some(10),
             max_state: Some(75),
+            max_freq_mhz: None,
+            min_parked_cores_pct: None,
         },
     );
     assert_ne!(mock.state.power, original);

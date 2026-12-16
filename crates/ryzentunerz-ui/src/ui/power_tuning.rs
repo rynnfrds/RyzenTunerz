@@ -607,6 +607,8 @@ impl Workspace {
                                 boost_mode: draft.boost_mode,
                                 min_state: draft.min_processor_state,
                                 max_state: draft.max_processor_state,
+                                max_freq_mhz: None,
+                                min_parked_cores_pct: None,
                             });
                         }
                         if ui
