@@ -229,7 +229,11 @@ impl Shared {
     fn frame(&self) -> (OsdConfig, OsdMetrics, Option<FrameStats>) {
         let content = self.content.lock().unwrap_or_else(|err| err.into_inner());
         let stats = content.capture.as_ref().and_then(|capture| {
-            capture.select_target(content.metrics.foreground_pid);
+            capture.select_target(
+                content.metrics.foreground_pid,
+                content.metrics.foreground_exe.as_deref(),
+            );
+            capture.flush();
             capture.stats()
         });
         (content.config.clone(), content.metrics.clone(), stats)
@@ -300,7 +304,8 @@ impl OverlayWindow {
             .lock()
             .unwrap_or_else(|err| err.into_inner());
         if let Some(capture) = &content.capture {
-            capture.select_target(metrics.foreground_pid);
+            capture.select_target(metrics.foreground_pid, metrics.foreground_exe.as_deref());
+            capture.flush();
         }
         content.metrics.clone_from(metrics);
     }

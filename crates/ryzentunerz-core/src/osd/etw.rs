@@ -1,28 +1,34 @@
 use std::{
+    collections::HashMap,
     ffi::c_void,
     io,
     mem::size_of,
+    path::Path,
     ptr::null,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
 };
 
 use windows_sys::{
     Win32::{
-        Foundation::{ERROR_ACCESS_DENIED, ERROR_SUCCESS, SYSTEMTIME},
+        Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_SUCCESS, SYSTEMTIME},
         System::{
             Diagnostics::Etw::{
                 CONTROLTRACE_HANDLE, CloseTrace, ControlTraceW, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
-                EVENT_RECORD, EVENT_TRACE, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_PROPERTIES,
-                EVENT_TRACE_REAL_TIME_MODE, EnableTraceEx2, PEVENT_RECORD_CALLBACK,
-                PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_RAW_TIMESTAMP,
-                PROCESS_TRACE_MODE_REAL_TIME, PROCESSTRACE_HANDLE, ProcessTrace, StartTraceW,
-                TRACE_LEVEL_INFORMATION, WNODE_FLAG_TRACED_GUID, WNODE_HEADER,
+                EVENT_RECORD, EVENT_TRACE, EVENT_TRACE_CONTROL_FLUSH, EVENT_TRACE_CONTROL_STOP,
+                EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE, EnableTraceEx2,
+                PEVENT_RECORD_CALLBACK, PROCESS_TRACE_MODE_EVENT_RECORD,
+                PROCESS_TRACE_MODE_RAW_TIMESTAMP, PROCESS_TRACE_MODE_REAL_TIME,
+                PROCESSTRACE_HANDLE, ProcessTrace, StartTraceW, TRACE_LEVEL_INFORMATION,
+                WNODE_FLAG_TRACED_GUID, WNODE_HEADER,
             },
             Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
+            Threading::{
+                OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+            },
         },
         UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
     },
@@ -31,7 +37,10 @@ use windows_sys::{
 
 const CAPACITY: usize = 240;
 const FPS_WINDOW_US: u64 = 1_000_000;
-const STALE_US: u64 = 1_500_000;
+const STALE_US: u64 = 3_000_000;
+const FLUSH_MIN_INTERVAL_US: u64 = 150_000;
+const MULTI_PROC_FALLBACK_IDLE_US: u64 = 500_000;
+const MAX_CACHED_CHILD_PIDS: usize = 64;
 const SESSION_NAME: &str = "RyzenTunerzOsdEtw";
 const INVALID_PROCESSTRACE_HANDLE: u64 = u64::MAX;
 const DXGI: GUID = GUID::from_u128(0xca11c036_0102_4a2d_a6ad_f03cfed5d3c9);
@@ -125,9 +134,13 @@ impl FrameStatsTracker {
         let slowest_total: f64 = slowest[..count].iter().map(|&delta| delta as f64).sum();
         Some(FrameStats {
             fps: (window_intervals as f64 * 1_000_000.0 / span as f64) as f32,
-            frametime_ms: (latest - self.recent(1)) as f32 / 1000.0,
+            frametime_ms: (span as f64 / (window_intervals as f64 * 1000.0)) as f32,
             low_1pct_fps: (count as f64 * 1_000_000.0 / slowest_total) as f32,
         })
+    }
+
+    fn is_idle(&self, now: u64, threshold_us: u64) -> bool {
+        self.len == 0 || now.saturating_sub(self.recent(0)) >= threshold_us
     }
 }
 
@@ -135,12 +148,17 @@ impl FrameStatsTracker {
 struct CaptureState {
     tracker: FrameStatsTracker,
     target_since: u64,
+    target_exe_lower: Option<String>,
+    pid_exe_match: HashMap<u32, bool>,
 }
 
 pub(super) struct FrameCapture {
-    target_pid: AtomicU32,
+    primary_pid: AtomicU32,
+    render_pid: AtomicU32,
     own_pid: u32,
     qpc_frequency: u64,
+    last_flush_us: AtomicU64,
+    controller: Mutex<Option<CONTROLTRACE_HANDLE>>,
     state: Mutex<CaptureState>,
 }
 
@@ -151,35 +169,103 @@ impl FrameCapture {
             return Err(io::Error::last_os_error());
         }
         Ok(Self {
-            target_pid: AtomicU32::new(0),
+            primary_pid: AtomicU32::new(0),
+            render_pid: AtomicU32::new(0),
             own_pid: std::process::id(),
             qpc_frequency: frequency as u64,
+            last_flush_us: AtomicU64::new(0),
+            controller: Mutex::default(),
             state: Mutex::default(),
         })
+    }
+
+    fn set_controller(&self, handle: CONTROLTRACE_HANDLE) {
+        *self
+            .controller
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = Some(handle);
+    }
+
+    fn take_controller(&self) -> Option<CONTROLTRACE_HANDLE> {
+        self.controller
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take()
+    }
+
+    pub(super) fn flush(&self) {
+        let Some(now) = self.now_micros() else {
+            return;
+        };
+        let prev = self.last_flush_us.load(Ordering::Relaxed);
+        if now.saturating_sub(prev) < FLUSH_MIN_INTERVAL_US {
+            return;
+        }
+        if self
+            .last_flush_us
+            .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let guard = self
+            .controller
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        if let Some(handle) = *guard {
+            unsafe {
+                ControlTraceW(
+                    handle,
+                    null(),
+                    TraceProperties::new().as_mut_ptr(),
+                    EVENT_TRACE_CONTROL_FLUSH,
+                );
+            }
+        }
     }
 
     fn to_micros(&self, counter: i64) -> u64 {
         (counter.max(0) as u128 * 1_000_000 / u128::from(self.qpc_frequency)) as u64
     }
 
-    pub(super) fn select_target(&self, foreground_pid: Option<u32>) {
-        let pid = foreground_pid
-            .filter(|&pid| pid != 0 && pid != self.own_pid)
-            .unwrap_or_else(|| {
+    pub(super) fn select_target(&self, foreground_pid: Option<u32>, foreground_exe: Option<&str>) {
+        let pid = match foreground_pid {
+            Some(0) => return,
+            Some(pid) if pid == self.own_pid => return,
+            Some(pid) => pid,
+            None => {
                 let mut pid = 0;
                 unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut pid) };
-                if pid == self.own_pid { 0 } else { pid }
-            });
-        if pid == self.target_pid.load(Ordering::Relaxed) {
+                // Preserve the last tracked target during transient focus gaps (Alt-Tab, own UI, desktop).
+                if pid == 0 || pid == self.own_pid {
+                    return;
+                }
+                pid
+            }
+        };
+        if pid == self.primary_pid.load(Ordering::Relaxed) {
             return;
         }
+        let exe_lower = foreground_exe
+            .and_then(|name| {
+                Path::new(name)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            })
+            .filter(|s| !s.is_empty())
+            .or_else(|| process_exe_lower(pid));
+
+        let Some(now) = self.now_micros() else {
+            return;
+        };
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
-        if let Some(now) = self.now_micros() {
-            state.tracker.set_target(pid);
-            // ProcessTrace can deliver buffered events that predate the foreground change.
-            state.target_since = now;
-            self.target_pid.store(pid, Ordering::Relaxed);
-        }
+        state.tracker.set_target(pid);
+        // Keep recent frames from the last window so real-time Present buffers aren't dropped.
+        state.target_since = now.saturating_sub(FPS_WINDOW_US);
+        state.target_exe_lower = exe_lower;
+        state.pid_exe_match.clear();
+        self.primary_pid.store(pid, Ordering::Relaxed);
+        self.render_pid.store(pid, Ordering::Relaxed);
     }
 
     pub(super) fn stats(&self) -> Option<FrameStats> {
@@ -191,10 +277,76 @@ impl FrameCapture {
             .stats(now)
     }
 
+    fn record_present(&self, pid: u32, timestamp: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        let primary = self.primary_pid.load(Ordering::Relaxed);
+        let render = self.render_pid.load(Ordering::Relaxed);
+
+        if pid == render {
+            if timestamp >= state.target_since {
+                state.tracker.record(pid, timestamp);
+            }
+            return;
+        }
+
+        if pid == primary {
+            self.render_pid.store(pid, Ordering::Relaxed);
+            state.tracker.set_target(pid);
+            if timestamp >= state.target_since {
+                state.tracker.record(pid, timestamp);
+            }
+            return;
+        }
+
+        if state
+            .tracker
+            .is_idle(timestamp, MULTI_PROC_FALLBACK_IDLE_US)
+            && let Some(target_exe) = state.target_exe_lower.as_deref()
+        {
+            let matched = if let Some(&cached) = state.pid_exe_match.get(&pid) {
+                cached
+            } else if state.pid_exe_match.len() < MAX_CACHED_CHILD_PIDS {
+                let matched = process_exe_lower(pid).as_deref() == Some(target_exe);
+                state.pid_exe_match.insert(pid, matched);
+                matched
+            } else {
+                false
+            };
+            if matched {
+                self.render_pid.store(pid, Ordering::Relaxed);
+                state.tracker.set_target(pid);
+                if timestamp >= state.target_since {
+                    state.tracker.record(pid, timestamp);
+                }
+            }
+        }
+    }
+
     fn now_micros(&self) -> Option<u64> {
         let mut counter = 0;
         (unsafe { QueryPerformanceCounter(&mut counter) } != 0).then(|| self.to_micros(counter))
     }
+}
+
+fn process_exe_lower(pid: u32) -> Option<String> {
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return None;
+    }
+    let mut path = vec![0u16; 1024];
+    let mut len = path.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len) };
+    unsafe {
+        CloseHandle(process);
+    }
+    if ok == 0 || len == 0 {
+        return None;
+    }
+    let full = String::from_utf16_lossy(&path[..len as usize]);
+    Path::new(&full)
+        .file_name()
+        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+        .filter(|name| !name.is_empty())
 }
 
 unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
@@ -204,7 +356,7 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
     let capture = unsafe { &*record.UserContext.cast::<FrameCapture>() };
     let header = &record.EventHeader;
     let pid = header.ProcessId;
-    if pid == 0 || pid != capture.target_pid.load(Ordering::Relaxed) {
+    if pid == 0 || pid == capture.own_pid {
         return;
     }
     let present_start = match header.EventDescriptor.Id {
@@ -214,10 +366,7 @@ unsafe extern "system" fn on_event(record: *mut EVENT_RECORD) {
     };
     if present_start {
         let timestamp = capture.to_micros(header.TimeStamp);
-        let mut state = capture.state.lock().unwrap_or_else(|err| err.into_inner());
-        if timestamp >= state.target_since {
-            state.tracker.record(pid, timestamp);
-        }
+        capture.record_present(pid, timestamp);
     }
 }
 
@@ -244,7 +393,7 @@ impl TraceProperties {
                     Flags: WNODE_FLAG_TRACED_GUID,
                     ..Default::default()
                 },
-                BufferSize: 64,
+                BufferSize: 16,
                 LogFileMode: EVENT_TRACE_REAL_TIME_MODE,
                 FlushTimer: 1,
                 LoggerNameOffset: size_of::<EVENT_TRACE_PROPERTIES>() as u32,
@@ -356,6 +505,7 @@ impl EtwFpsSession {
             )
         };
         check(error)?;
+        capture.set_controller(controller);
         let mut session = Self {
             controller,
             trace: None,
@@ -416,9 +566,10 @@ impl EtwFpsSession {
 
 impl Drop for EtwFpsSession {
     fn drop(&mut self) {
+        let controller = self.capture.take_controller().unwrap_or(self.controller);
         unsafe {
             ControlTraceW(
-                self.controller,
+                controller,
                 null(),
                 TraceProperties::new().as_mut_ptr(),
                 EVENT_TRACE_CONTROL_STOP,
@@ -450,7 +601,7 @@ mod tests {
     }
 
     #[test]
-    fn counts_intervals_in_the_latest_second_and_keeps_the_latest_frametime() {
+    fn counts_intervals_in_the_latest_second_and_averages_window_frametime() {
         let mut tracker = FrameStatsTracker::default();
         tracker.set_target(1);
         for timestamp in [0, 100_000, 800_000, 1_200_000, 1_650_000, 1_800_000] {
@@ -458,8 +609,53 @@ mod tests {
         }
         let stats = tracker.stats(1_800_000).unwrap();
         assert_close(stats.fps, 3.0);
-        assert_close(stats.frametime_ms, 150.0);
+        assert_close(stats.frametime_ms, 1000.0 / 3.0);
         assert_close(stats.low_1pct_fps, 1.0 / 0.7);
+    }
+
+    #[test]
+    fn retains_stats_across_moderate_etw_gaps_and_ignores_transient_zero_pid() {
+        let capture = FrameCapture::new().unwrap();
+        capture.select_target(Some(4242), Some("chrome.exe"));
+        assert_eq!(capture.primary_pid.load(Ordering::Relaxed), 4242);
+        // Transient pid == 0 (or self pid) must not reset primary target or tracker.
+        let own = capture.own_pid;
+        capture.select_target(Some(own), Some("ryzentunerz.exe"));
+        assert_eq!(capture.primary_pid.load(Ordering::Relaxed), 4242);
+
+        let now = capture.now_micros().unwrap();
+        capture.record_present(4242, now);
+        capture.record_present(4242, now + 100_000);
+        // 2.0 s ETW buffer delay remains valid under STALE_US (3.0 s).
+        assert!(
+            capture
+                .state
+                .lock()
+                .unwrap()
+                .tracker
+                .stats(now + 2_100_000)
+                .is_some()
+        );
+
+        // Sibling process matching target exe name takes over when primary process is idle.
+        {
+            let mut state = capture.state.lock().unwrap();
+            state.pid_exe_match.insert(5252, true);
+        }
+        capture.record_present(5252, now + 2_980_000);
+        capture.record_present(5252, now + 3_000_000);
+        assert_eq!(capture.render_pid.load(Ordering::Relaxed), 5252);
+        assert_close(
+            capture
+                .state
+                .lock()
+                .unwrap()
+                .tracker
+                .stats(now + 3_000_000)
+                .unwrap()
+                .fps,
+            50.0,
+        );
     }
 
     #[test]
