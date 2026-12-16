@@ -393,7 +393,12 @@ fn handle_client(pipe: PipeHandle, requests: Sender<IpcEnvelope>, stop: Arc<Atom
                 } else {
                     match reply_rx.recv_timeout(Duration::from_secs(8)) {
                         Ok(resp) => {
-                            let _ = write_response(pipe.0, &resp, Some(&stop), is_shutdown);
+                            let _ = write_response(
+                                pipe.0,
+                                &resp,
+                                if is_shutdown { None } else { Some(&stop) },
+                                is_shutdown,
+                            );
                             if is_shutdown {
                                 break;
                             }

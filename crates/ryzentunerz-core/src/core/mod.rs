@@ -598,7 +598,11 @@ impl CoreApp {
             profile_name: profiles::find_profile(&self.config.profiles, &profile_id)
                 .map_or(profile_id, |profile| profile.name.clone()),
             cpu_temp_c: telemetry.tctl_temp_c,
-            power_w: telemetry.socket_power_w.or(telemetry.stapm_value_w),
+            power_w: telemetry
+                .socket_power_w
+                .or(telemetry.fast_value_w)
+                .or(telemetry.slow_value_w)
+                .or(telemetry.stapm_value_w),
             cpu_avg_mhz: telemetry.core_avg_clk_mhz,
             cpu_peak_mhz: telemetry.core_max_clk_mhz,
             cpu_usage_percent: Some(telemetry.cpu_util_percent),
