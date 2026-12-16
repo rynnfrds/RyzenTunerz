@@ -1,0 +1,135 @@
+use super::*;
+
+const SAMPLES: usize = 60;
+
+pub fn record(history: &mut VecDeque<TelemetrySnapshot>, t: &TelemetrySnapshot) {
+    if let Some(last) = history.back() {
+        if t.source != last.source || t.timestamp_unix_ms < last.timestamp_unix_ms {
+            history.clear();
+        } else if t.timestamp_unix_ms == last.timestamp_unix_ms {
+            return;
+        }
+    }
+    if history.len() == SAMPLES {
+        history.pop_front();
+    }
+    history.push_back(t.clone());
+}
+
+type Reading = fn(&TelemetrySnapshot) -> Option<f32>;
+const METRICS: [(&str, &str, Reading); 4] = [
+    ("CPU usage", "%", |t| Some(t.cpu_util_percent)),
+    ("Tctl temperature", "°C", |t| t.tctl_temp_c),
+    ("Package / STAPM power", "W", |t| {
+        t.socket_power_w.or(t.stapm_value_w)
+    }),
+    ("iGPU clock", "MHz", |t| t.igpu_clk_mhz),
+];
+
+pub fn show(ui: &mut Ui, s: &CoreStatusSnapshot, history: &VecDeque<TelemetrySnapshot>) {
+    let source = match s.telemetry.as_ref().map(|t| t.source) {
+        Some(TelemetrySource::Mock) => "Mock Mode",
+        Some(TelemetrySource::PmTableAndWin32) => "PM table + Win32",
+        Some(TelemetrySource::Win32Only) => "Win32 only",
+        None if s.is_mock => "Mock Mode",
+        None => "Unavailable",
+    };
+    ui.weak(format!(
+        "Telemetry source   /   {source}      •      Last {SAMPLES} samples"
+    ));
+    for row in METRICS.chunks(2) {
+        ui.columns(2, |cols| {
+            for (col, &(name, unit, read)) in cols.iter_mut().zip(row) {
+                panel(col, name, |ui| {
+                    let value = s.telemetry.as_ref().and_then(read);
+                    ui.label(
+                        RichText::new(numeric(value.map(f64::from), unit))
+                            .monospace()
+                            .size(22.0),
+                    );
+                    let (rect, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 68.0),
+                        egui::Sense::hover(),
+                    );
+                    let c = colors(ui);
+                    let painter = ui.painter_at(rect);
+                    painter.hline(rect.x_range(), rect.bottom() - 1.0, (1.0, c.line));
+                    let points: Vec<_> = history
+                        .iter()
+                        .map(|t| read(t).filter(|x| x.is_finite()))
+                        .collect();
+                    let high = points.iter().flatten().copied().fold(1.0, f32::max);
+                    let scale = if unit == "%" { 100.0 } else { high };
+                    let mut prev = None;
+                    for (i, v) in points.iter().enumerate() {
+                        let pos = v.map(|v| {
+                            egui::pos2(
+                                rect.right()
+                                    - rect.width() * (points.len() - 1 - i) as f32
+                                        / (SAMPLES - 1) as f32,
+                                rect.bottom()
+                                    - 2.0
+                                    - (rect.height() - 4.0) * (v / scale).clamp(0.0, 1.0),
+                            )
+                        });
+                        if let (Some(a), Some(b)) = (prev, pos) {
+                            painter.line_segment([a, b], (1.5, c.ink));
+                        }
+                        prev = pos;
+                    }
+                });
+            }
+        });
+    }
+    panel(ui, "Hardware & safety events", |ui| {
+        if s.recent_events.is_empty() {
+            ui.weak("No events recorded.");
+            return;
+        }
+        let c = colors(ui);
+        let width = (ui.available_width() - 320.0).max(240.0);
+        egui::Grid::new("events")
+            .spacing([16.0, 8.0])
+            .striped(true)
+            .show(ui, |ui| {
+                for text in ["UTC", "Level", "Category", "Message"] {
+                    ui.weak(text);
+                }
+                ui.end_row();
+                for e in &s.recent_events {
+                    ui.monospace(time(e.timestamp_unix_ms));
+                    let (label, color) = match e.severity {
+                        EventSeverity::Info => ("Info", c.muted),
+                        EventSeverity::Warning => ("Warning", c.warning),
+                        EventSeverity::Error => ("Error", c.error),
+                    };
+                    ui.colored_label(color, label);
+                    ui.label(&e.category);
+                    ui.vertical(|ui| {
+                        ui.set_max_width(width);
+                        ui.label(&e.message);
+                    });
+                    ui.end_row();
+                }
+            });
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn history_is_bounded_and_deduplicated() {
+        let mut samples = VecDeque::new();
+        for i in 1..=80 {
+            let t = TelemetrySnapshot {
+                timestamp_unix_ms: i,
+                ..Default::default()
+            };
+            record(&mut samples, &t);
+            record(&mut samples, &t);
+        }
+        assert_eq!(samples.len(), 60);
+        assert_eq!(samples.front().unwrap().timestamp_unix_ms, 21);
+    }
+}
