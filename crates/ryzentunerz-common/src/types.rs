@@ -707,11 +707,30 @@ pub enum ThemeMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
+pub enum OsdLayout {
+    #[default]
+    SingleLine,
+    Stacked,
+}
+
+impl OsdLayout {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::SingleLine => "Single line",
+            Self::Stacked => "Stacked",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
 pub enum OsdCorner {
     #[default]
     TopLeft,
+    TopCenter,
     TopRight,
     BottomLeft,
+    BottomCenter,
     BottomRight,
 }
 
@@ -719,8 +738,10 @@ impl OsdCorner {
     pub fn display_name(self) -> &'static str {
         match self {
             Self::TopLeft => "Top left",
+            Self::TopCenter => "Top center",
             Self::TopRight => "Top right",
             Self::BottomLeft => "Bottom left",
+            Self::BottomCenter => "Bottom center",
             Self::BottomRight => "Bottom right",
         }
     }
@@ -730,7 +751,9 @@ impl OsdCorner {
 #[serde(default)]
 pub struct OsdConfig {
     pub enabled: bool,
+    pub layout: OsdLayout,
     pub corner: OsdCorner,
+    pub font_size: u8,
     pub opacity_percent: u8,
     pub refresh_ms: u32,
     pub show_fps: bool,
@@ -747,8 +770,10 @@ impl Default for OsdConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            layout: OsdLayout::SingleLine,
             corner: OsdCorner::TopLeft,
-            opacity_percent: 85,
+            font_size: 13,
+            opacity_percent: 70,
             refresh_ms: 1000,
             show_fps: true,
             show_frametime: true,
@@ -756,7 +781,7 @@ impl Default for OsdConfig {
             show_power: true,
             show_cpu_clock: true,
             show_cpu_usage: true,
-            show_profile: true,
+            show_profile: false,
             show_power_source: false,
         }
     }
@@ -968,7 +993,10 @@ mod tests {
         assert_eq!(cfg.theme, ThemeMode::Light);
         assert_eq!(cfg.active_profile_id, "balanced");
         assert!(!cfg.osd.enabled);
-        assert_eq!(cfg.osd.opacity_percent, 85);
+        assert_eq!(cfg.osd.layout, OsdLayout::SingleLine);
+        assert_eq!(cfg.osd.font_size, 13);
+        assert_eq!(cfg.osd.opacity_percent, 70);
+        assert!(!cfg.osd.show_profile);
         assert!(!cfg.power_automation.auto_switch_enabled);
         assert!(!cfg.hotkeys.enabled);
         assert!(cfg.hotkeys.tray_notifications_enabled);

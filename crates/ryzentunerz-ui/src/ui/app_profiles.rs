@@ -123,47 +123,53 @@ impl Workspace {
         };
         let mut cancel = false;
         panel(ui, "Rule editor", |ui| {
-            egui::Grid::new("edit rule").show(ui, |ui| {
-                label_with_tip(
-                    ui,
-                    "Rule name",
-                    "Rule Name: Friendly label identifying this rule in the list and active status.",
-                );
-                ui.text_edit_singleline(&mut rule.name);
-                ui.end_row();
-                label_with_tip(
-                    ui,
-                    "App file",
-                    "Executable Pattern: Target .exe filename (e.g. game.exe) or full executable path watched via foreground window events (no process injection).",
-                );
-                ui.horizontal_wrapped(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut rule.exe_pattern).desired_width(240.0));
-                    if ui.button("Browse...").clicked()
-                        && let Some(path) = self.file(Dialog::Executable)
-                    {
-                        rule.exe_pattern = path.to_string_lossy().into_owned();
-                        rule.match_full_path = true;
-                        if rule.name.trim().is_empty() {
-                            rule.name = path
-                                .file_stem()
-                                .unwrap_or_default()
-                                .to_string_lossy()
-                                .into_owned();
-                        }
-                    }
-                    if ui.button("Pick running app...").clicked() {
-                        self.running_picker = Some(RunningAppPicker {
-                            loading: true,
-                            ..Default::default()
-                        });
-                        self.queue(IpcRequest::ListRunningApps);
-                    }
-                    info_tip(
+            egui::Grid::new("edit rule")
+                .spacing([16.0, 8.0])
+                .show(ui, |ui| {
+                    label_with_tip(
                         ui,
-                        "Running Window List: Inspects visible application windows via Win32 EnumWindows (zero process injection).",
+                        "Rule name",
+                        "Rule Name: Friendly label identifying this rule in the list and active status.",
                     );
-                });
-                ui.end_row();
+                    ui.add(egui::TextEdit::singleline(&mut rule.name).desired_width(340.0));
+                    ui.end_row();
+                    label_with_tip(
+                        ui,
+                        "App file",
+                        "Executable Pattern: Target .exe filename (e.g. game.exe) or full executable path watched via foreground window events (no process injection).",
+                    );
+                    ui.vertical(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut rule.exe_pattern).desired_width(340.0),
+                        );
+                        ui.horizontal(|ui| {
+                            if ui.button("Browse...").clicked()
+                                && let Some(path) = self.file(Dialog::Executable)
+                            {
+                                rule.exe_pattern = path.to_string_lossy().into_owned();
+                                rule.match_full_path = true;
+                                if rule.name.trim().is_empty() {
+                                    rule.name = path
+                                        .file_stem()
+                                        .unwrap_or_default()
+                                        .to_string_lossy()
+                                        .into_owned();
+                                }
+                            }
+                            if ui.button("Pick running app...").clicked() {
+                                self.running_picker = Some(RunningAppPicker {
+                                    loading: true,
+                                    ..Default::default()
+                                });
+                                self.queue(IpcRequest::ListRunningApps);
+                            }
+                            info_tip(
+                                ui,
+                                "Running Window List: Inspects visible application windows via Win32 EnumWindows (zero process injection).",
+                            );
+                        });
+                    });
+                    ui.end_row();
                 label_with_tip(
                     ui,
                     "Match mode",

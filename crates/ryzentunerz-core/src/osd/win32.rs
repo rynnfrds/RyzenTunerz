@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ryzentunerz_common::{OsdConfig, OsdCorner, OsdMetrics};
+use ryzentunerz_common::{OsdConfig, OsdCorner, OsdLayout, OsdMetrics};
 use windows_sys::{
     Win32::{
         Foundation::{
@@ -22,9 +22,9 @@ use windows_sys::{
         Graphics::Gdi::{
             AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
             BLENDFUNCTION, CreateCompatibleDC, CreateDIBSection, CreateFontIndirectW,
-            DIB_RGB_COLORS, DT_END_ELLIPSIS, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
-            DeleteDC, DeleteObject, DrawTextW, FW_MEDIUM, FW_SEMIBOLD, GdiFlush, HDC, HGDIOBJ,
-            LOGFONTW, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+            DIB_RGB_COLORS, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC,
+            DeleteObject, DrawTextW, FW_MEDIUM, FW_SEMIBOLD, GdiFlush, GetTextExtentPoint32W, HDC,
+            HGDIOBJ, LOGFONTW, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
         },
         System::{
             LibraryLoader::GetModuleHandleW,
@@ -45,25 +45,29 @@ use windows_sys::{
 
 use super::etw::{FrameCapture, FrameStats};
 
-const WIDTH: i32 = 320;
-const HEADER_HEIGHT: i32 = 36;
-const ROW_HEIGHT: i32 = 23;
-const MAX_ROWS: i32 = 7;
-const FOOTER_HEIGHT: i32 = 8;
-const MAX_HEIGHT: i32 = HEADER_HEIGHT + MAX_ROWS * ROW_HEIGHT + FOOTER_HEIGHT;
-const PADDING: i32 = 13;
+const MAX_WIDTH: i32 = 1440;
+const MAX_HEIGHT: i32 = 320;
+const MIN_STACKED_WIDTH: i32 = 190;
 const MARGIN: i32 = 16;
-const CHARCOAL: u32 = 0xff141416;
-const BORDER: u32 = 0xff323236;
-const TEXT: COLORREF = rgb(239, 239, 240);
-const MUTED: COLORREF = rgb(167, 167, 173);
-const AMBER: COLORREF = rgb(236, 188, 108);
-const RED: COLORREF = rgb(255, 120, 122);
-const CLASS_NAME: *const u16 = w!("RyzenTunerzOsdOverlay");
 
-const fn rgb(red: u8, green: u8, blue: u8) -> COLORREF {
-    red as u32 | ((green as u32) << 8) | ((blue as u32) << 16)
+const BG_RGB: (u8, u8, u8) = (0x14, 0x14, 0x16);
+const BORDER_RGB: (u8, u8, u8) = (0x32, 0x32, 0x36);
+const SHADOW_RGB: (u8, u8, u8) = (0x08, 0x08, 0x0A);
+const TEXT_RGB: (u8, u8, u8) = (242, 242, 244);
+const MUTED_RGB: (u8, u8, u8) = (176, 176, 184);
+const AMBER_RGB: (u8, u8, u8) = (236, 188, 108);
+const RED_RGB: (u8, u8, u8) = (255, 120, 122);
+
+const fn colorref(rgb: (u8, u8, u8)) -> COLORREF {
+    rgb.0 as u32 | ((rgb.1 as u32) << 8) | ((rgb.2 as u32) << 16)
 }
+
+const TEXT: COLORREF = colorref(TEXT_RGB);
+const MUTED: COLORREF = colorref(MUTED_RGB);
+const AMBER: COLORREF = colorref(AMBER_RGB);
+const RED: COLORREF = colorref(RED_RGB);
+
+const CLASS_NAME: *const u16 = w!("RyzenTunerzOsdOverlay");
 
 #[derive(Debug, PartialEq, Eq)]
 struct OsdRow {
@@ -72,12 +76,41 @@ struct OsdRow {
     color: COLORREF,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct OsdSegment {
+    tag: &'static str,
+    value: String,
+    color: COLORREF,
+}
+
+fn temp_color(temp_c: Option<f32>) -> COLORREF {
+    match temp_c {
+        Some(temp) if temp >= 92.0 => RED,
+        Some(temp) if temp >= 85.0 => AMBER,
+        _ => TEXT,
+    }
+}
+
+fn format_power_source(metrics: &OsdMetrics, compact: bool) -> String {
+    if metrics.ac_online {
+        "AC".into()
+    } else if compact {
+        metrics
+            .battery_percent
+            .map_or_else(|| "BAT".into(), |percent| format!("BAT {percent}%"))
+    } else {
+        metrics
+            .battery_percent
+            .map_or_else(|| "Battery".into(), |percent| format!("Battery {percent}%"))
+    }
+}
+
 fn format_osd_rows(
     config: &OsdConfig,
     metrics: &OsdMetrics,
     etw_stats: Option<FrameStats>,
 ) -> Vec<OsdRow> {
-    let mut rows = Vec::with_capacity(MAX_ROWS as usize);
+    let mut rows = Vec::with_capacity(7);
     let mut push = |label, value, color| {
         rows.push(OsdRow {
             label,
@@ -102,23 +135,18 @@ fn format_osd_rows(
             .low_1pct_fps
             .or(etw_stats.map(|stats| stats.low_1pct_fps));
         let frametime = match (time, low) {
-            (Some(time), Some(low)) => format!("{time:.1} ms  |  1% {low:.0}"),
+            (Some(time), Some(low)) => format!("{time:.1} ms | 1% {low:.0}"),
             (Some(time), None) => format!("{time:.1} ms"),
-            (None, Some(low)) => format!("--  |  1% {low:.0}"),
+            (None, Some(low)) => format!("-- | 1% {low:.0}"),
             (None, None) => missing(),
         };
         push("Frametime", frametime, TEXT);
     }
     if config.show_cpu_temp {
-        let color = match metrics.cpu_temp_c {
-            Some(temp) if temp >= 92.0 => RED,
-            Some(temp) if temp >= 85.0 => AMBER,
-            _ => TEXT,
-        };
         let temp = metrics
             .cpu_temp_c
             .map_or_else(missing, |temp| format!("{temp:.1} C"));
-        push("CPU temp", temp, color);
+        push("CPU temp", temp, temp_color(metrics.cpu_temp_c));
     }
     if config.show_power {
         let power = metrics
@@ -137,20 +165,86 @@ fn format_osd_rows(
     if config.show_cpu_usage {
         let usage = metrics
             .cpu_usage_percent
-            .map_or_else(missing, |usage| format!("{usage:.1} %"));
+            .map_or_else(missing, |usage| format!("{usage:.1}%"));
         push("CPU usage", usage, TEXT);
     }
     if config.show_power_source {
-        let source = if metrics.ac_online {
-            "AC".into()
-        } else {
-            metrics
-                .battery_percent
-                .map_or_else(|| "Battery".into(), |percent| format!("Battery {percent}%"))
-        };
-        push("Power source", source, TEXT);
+        push("Power source", format_power_source(metrics, false), TEXT);
     }
     rows
+}
+
+fn format_single_line_segments(
+    config: &OsdConfig,
+    metrics: &OsdMetrics,
+    etw_stats: Option<FrameStats>,
+) -> Vec<OsdSegment> {
+    let mut segments = Vec::with_capacity(7);
+    let mut push = |tag, value, color| {
+        segments.push(OsdSegment { tag, value, color });
+    };
+    let missing = || "--".into();
+
+    if config.show_fps {
+        let fps = metrics.fps.or(etw_stats.map(|stats| stats.fps));
+        push(
+            "FPS",
+            fps.map_or_else(missing, |fps| format!("{fps:.0}")),
+            TEXT,
+        );
+    }
+    if config.show_frametime {
+        let time = metrics
+            .frametime_ms
+            .or(etw_stats.map(|stats| stats.frametime_ms));
+        let low = metrics
+            .low_1pct_fps
+            .or(etw_stats.map(|stats| stats.low_1pct_fps));
+        let frametime = match (time, low) {
+            (Some(time), Some(low)) => format!("{time:.1}ms 1% {low:.0}"),
+            (Some(time), None) => format!("{time:.1}ms"),
+            (None, Some(low)) => format!("-- 1% {low:.0}"),
+            (None, None) => missing(),
+        };
+        push("FT", frametime, TEXT);
+    }
+    if config.show_cpu_temp {
+        let temp = metrics
+            .cpu_temp_c
+            .map_or_else(missing, |temp| format!("{temp:.0}C"));
+        push("CPU", temp, temp_color(metrics.cpu_temp_c));
+    }
+    if config.show_power {
+        let power = metrics
+            .power_w
+            .map_or_else(missing, |power| format!("{power:.1}W"));
+        push("PWR", power, TEXT);
+    }
+    if config.show_cpu_clock {
+        let clock = match (metrics.cpu_avg_mhz, metrics.cpu_peak_mhz) {
+            (Some(avg), Some(peak)) => format!("{:.1}/{:.1}GHz", avg / 1000.0, peak / 1000.0),
+            (Some(value), None) | (None, Some(value)) => format!("{:.1}GHz", value / 1000.0),
+            (None, None) => missing(),
+        };
+        push("CLK", clock, TEXT);
+    }
+    if config.show_cpu_usage {
+        let usage = metrics
+            .cpu_usage_percent
+            .map_or_else(missing, |usage| format!("{usage:.0}%"));
+        push("USE", usage, TEXT);
+    }
+    if config.show_power_source {
+        push("PWR", format_power_source(metrics, true), TEXT);
+    }
+    if segments.is_empty() {
+        segments.push(OsdSegment {
+            tag: "OSD",
+            value: missing(),
+            color: MUTED,
+        });
+    }
+    segments
 }
 
 fn compute_overlay_rect(
@@ -168,11 +262,16 @@ fn compute_overlay_rect(
     let margin_y = margin.clamp(0, (available_height - height) / 2);
     let left = match corner {
         OsdCorner::TopLeft | OsdCorner::BottomLeft => work_area.left + margin_x,
+        OsdCorner::TopCenter | OsdCorner::BottomCenter => {
+            work_area.left + (available_width - width) / 2
+        }
         OsdCorner::TopRight | OsdCorner::BottomRight => work_area.right - margin_x - width,
     };
     let top = match corner {
-        OsdCorner::TopLeft | OsdCorner::TopRight => work_area.top + margin_y,
-        OsdCorner::BottomLeft | OsdCorner::BottomRight => work_area.bottom - margin_y - height,
+        OsdCorner::TopLeft | OsdCorner::TopCenter | OsdCorner::TopRight => work_area.top + margin_y,
+        OsdCorner::BottomLeft | OsdCorner::BottomCenter | OsdCorner::BottomRight => {
+            work_area.bottom - margin_y - height
+        }
     };
     RECT {
         left,
@@ -182,19 +281,121 @@ fn compute_overlay_rect(
     }
 }
 
-fn restore_card_alpha(pixels: &mut [u32], width: usize, height: usize) {
-    if width < 3 || height < 3 {
-        pixels.fill(0);
+fn premultiply(rgb: (u8, u8, u8), alpha: u8) -> u32 {
+    let a = u32::from(alpha);
+    let r = (u32::from(rgb.0) * a + 127) / 255;
+    let g = (u32::from(rgb.1) * a + 127) / 255;
+    let b = (u32::from(rgb.2) * a + 127) / 255;
+    (a << 24) | (r << 16) | (g << 8) | b
+}
+
+fn blend_premultiplied(dst: u32, rgb: (u8, u8, u8), sa: u8) -> u32 {
+    if sa == 0 {
+        return dst;
+    }
+    let sa32 = u32::from(sa);
+    let sr = (u32::from(rgb.0) * sa32 + 127) / 255;
+    let sg = (u32::from(rgb.1) * sa32 + 127) / 255;
+    let sb = (u32::from(rgb.2) * sa32 + 127) / 255;
+
+    let inv = 255 - sa32;
+    let da = (dst >> 24) & 0xff;
+    let dr = (dst >> 16) & 0xff;
+    let dg = (dst >> 8) & 0xff;
+    let db = dst & 0xff;
+
+    let oa = (sa32 + (da * inv + 127) / 255).min(255);
+    let or = (sr + (dr * inv + 127) / 255).min(255);
+    let og = (sg + (dg * inv + 127) / 255).min(255);
+    let ob = (sb + (db * inv + 127) / 255).min(255);
+    (oa << 24) | (or << 16) | (og << 8) | ob
+}
+
+fn fill_card_background(
+    pixels: &mut [u32],
+    stride: usize,
+    width: usize,
+    height: usize,
+    bg_alpha: u8,
+) {
+    if bg_alpha == 0 {
+        for y in 0..height {
+            pixels[y * stride..y * stride + width].fill(0);
+        }
         return;
     }
-    for (y, row) in pixels.chunks_exact_mut(width).take(height).enumerate() {
-        if y == 0 || y == height - 1 {
-            row.fill(0);
+    let fill = premultiply(BG_RGB, bg_alpha);
+    let border_alpha = bg_alpha.saturating_add(36);
+    let border = premultiply(BORDER_RGB, border_alpha);
+    for y in 0..height {
+        let row = &mut pixels[y * stride..y * stride + width];
+        if y == 0 || y + 1 == height {
+            row.fill(border);
         } else {
-            row[0] = 0;
-            row[width - 1] = 0;
-            for pixel in &mut row[1..width - 1] {
-                *pixel |= 0xff00_0000;
+            row.fill(fill);
+            if width >= 2 {
+                row[0] = border;
+                row[width - 1] = border;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn composite_text_mask(
+    out_pixels: &mut [u32],
+    mask_pixels: &[u32],
+    stride: usize,
+    width: usize,
+    height: usize,
+    rect: RECT,
+    rgb: (u8, u8, u8),
+    with_shadow: bool,
+) {
+    let x0 = rect.left.clamp(0, width as i32) as usize;
+    let x1 = rect.right.clamp(0, width as i32) as usize;
+    let y0 = rect.top.clamp(0, height as i32) as usize;
+    let y1 = rect.bottom.clamp(0, height as i32) as usize;
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+
+    let coverage = |px: u32| -> u8 {
+        let r = ((px >> 16) & 0xff) as u8;
+        let g = ((px >> 8) & 0xff) as u8;
+        let b = (px & 0xff) as u8;
+        r.max(g).max(b)
+    };
+
+    if with_shadow {
+        for y in y0..y1 {
+            let sy = y + 1;
+            if sy >= height {
+                continue;
+            }
+            let src_row = &mask_pixels[y * stride..];
+            let dst_row = &mut out_pixels[sy * stride..];
+            for (x, &mask_px) in src_row.iter().enumerate().take(x1).skip(x0) {
+                let sx = x + 1;
+                if sx >= width {
+                    continue;
+                }
+                let cov = coverage(mask_px);
+                if cov > 0 {
+                    let sa = ((u32::from(cov) * 215 + 127) / 255) as u8;
+                    dst_row[sx] = blend_premultiplied(dst_row[sx], SHADOW_RGB, sa);
+                }
+            }
+        }
+    }
+
+    for y in y0..y1 {
+        let src_row = &mask_pixels[y * stride..];
+        let dst_row = &mut out_pixels[y * stride..];
+        for (x, dst_px) in dst_row.iter_mut().enumerate().take(x1).skip(x0) {
+            let cov = coverage(src_row[x]);
+            if cov > 0 {
+                *dst_px = blend_premultiplied(*dst_px, rgb, cov);
             }
         }
     }
@@ -466,9 +667,23 @@ impl NativeWindow {
         {
             return Err(io::Error::last_os_error());
         }
-        let rows = format_osd_rows(config, metrics, stats);
-        let height = HEADER_HEIGHT + rows.len() as i32 * ROW_HEIGHT + FOOTER_HEIGHT;
-        let rect = compute_overlay_rect(area, WIDTH, height, config.corner, MARGIN);
+        let font_size = config.font_size.clamp(10, 20);
+        self.surface.ensure_fonts(font_size)?;
+        let bg_alpha = (u32::from(config.opacity_percent.min(100)) * 255 / 100) as u8;
+        let (desired_width, desired_height) = match config.layout {
+            OsdLayout::SingleLine => {
+                let segments = format_single_line_segments(config, metrics, stats);
+                self.surface
+                    .draw_single_line(font_size, bg_alpha, &segments)
+            }
+            OsdLayout::Stacked => {
+                let rows = format_osd_rows(config, metrics, stats);
+                self.surface.draw_stacked(font_size, bg_alpha, &rows)
+            }
+        };
+        let width = desired_width.clamp(32, MAX_WIDTH);
+        let height = desired_height.clamp(20, MAX_HEIGHT);
+        let rect = compute_overlay_rect(area, width, height, config.corner, MARGIN);
         let position = POINT {
             x: rect.left,
             y: rect.top,
@@ -480,21 +695,16 @@ impl NativeWindow {
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,
-            SourceConstantAlpha: (u16::from(config.opacity_percent.clamp(30, 100)) * 255 / 100)
-                as u8,
+            SourceConstantAlpha: 255,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
-        let profile = config.show_profile.then_some(metrics.profile_name.as_str());
-        self.surface.draw(height, profile, &rows);
-        // The offscreen DIB is the back buffer. Windows copies the completed image into
-        // the layered window's backing store in one operation.
         let result = unsafe {
             UpdateLayeredWindow(
                 self.hwnd,
                 null_mut(),
                 &position,
                 &size,
-                self.surface.dc,
+                self.surface.out_dc,
                 &POINT::default(),
                 0,
                 &blend,
@@ -518,34 +728,24 @@ impl Drop for NativeWindow {
     }
 }
 
-struct CardSurface {
+struct DibSurface {
     dc: HDC,
     bitmap: HGDIOBJ,
     original_bitmap: HGDIOBJ,
     pixels: *mut u32,
-    label_font: HGDIOBJ,
-    value_font: HGDIOBJ,
 }
 
-impl CardSurface {
-    fn new() -> io::Result<Self> {
+impl DibSurface {
+    fn new(width: i32, height: i32) -> io::Result<Self> {
         let dc = unsafe { CreateCompatibleDC(null_mut()) };
         if dc.is_null() {
             return Err(io::Error::last_os_error());
         }
-        let mut surface = Self {
-            dc,
-            bitmap: null_mut(),
-            original_bitmap: null_mut(),
-            pixels: null_mut(),
-            label_font: null_mut(),
-            value_font: null_mut(),
-        };
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: WIDTH,
-                biHeight: -MAX_HEIGHT,
+                biWidth: width,
+                biHeight: -height,
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB,
@@ -554,83 +754,374 @@ impl CardSurface {
             ..Default::default()
         };
         let mut pixels = null_mut();
-        surface.bitmap =
+        let bitmap =
             unsafe { CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut pixels, null_mut(), 0) };
-        if surface.bitmap.is_null() || pixels.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        surface.pixels = pixels.cast();
-        surface.original_bitmap = unsafe { SelectObject(dc, surface.bitmap) };
-        if surface.original_bitmap.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        surface.label_font = create_font(13, FW_MEDIUM)?;
-        surface.value_font = create_font(15, FW_SEMIBOLD)?;
-        unsafe { SetBkMode(dc, TRANSPARENT as i32) };
-        Ok(surface)
-    }
-
-    fn draw(&mut self, height: i32, profile: Option<&str>, rows: &[OsdRow]) {
-        let width = WIDTH as usize;
-        let height = height as usize;
-        let pixels = unsafe { slice::from_raw_parts_mut(self.pixels, width * height) };
-        for (y, row) in pixels.chunks_exact_mut(width).enumerate() {
-            row.fill(0);
-            if y == 0 || y == height - 1 {
-                continue;
+        if bitmap.is_null() || pixels.is_null() {
+            let err = io::Error::last_os_error();
+            unsafe {
+                if !bitmap.is_null() {
+                    DeleteObject(bitmap);
+                }
+                DeleteDC(dc);
             }
-            row[1..width - 1].fill(if y == 1 || y == height - 2 {
-                BORDER
-            } else {
-                CHARCOAL
-            });
-            row[1] = BORDER;
-            row[width - 2] = BORDER;
+            return Err(err);
         }
-        let line = (HEADER_HEIGHT - 4) as usize * width;
-        pixels[line + PADDING as usize..line + width - PADDING as usize].fill(BORDER);
-
-        let title = text_rect(PADDING, 2, 146, HEADER_HEIGHT - 4);
-        let profile_rect = text_rect(146, 2, WIDTH - PADDING, HEADER_HEIGHT - 4);
-        let original_font = unsafe { SelectObject(self.dc, self.value_font) };
-        draw_text(self.dc, "RYZENTUNERZ", title, TEXT, 0);
-        unsafe { SelectObject(self.dc, self.label_font) };
-        if let Some(profile) = profile {
-            draw_text(self.dc, profile, profile_rect, MUTED, DT_RIGHT);
+        let original_bitmap = unsafe { SelectObject(dc, bitmap) };
+        if original_bitmap.is_null() {
+            let err = io::Error::last_os_error();
+            unsafe {
+                DeleteObject(bitmap);
+                DeleteDC(dc);
+            }
+            return Err(err);
         }
-        for (index, row) in rows.iter().enumerate() {
-            let top = HEADER_HEIGHT + index as i32 * ROW_HEIGHT;
-            let label = text_rect(PADDING, top, 130, top + ROW_HEIGHT);
-            let value = text_rect(130, top, WIDTH - PADDING, top + ROW_HEIGHT);
-            unsafe { SelectObject(self.dc, self.label_font) };
-            draw_text(self.dc, row.label, label, MUTED, 0);
-            unsafe { SelectObject(self.dc, self.value_font) };
-            draw_text(self.dc, &row.value, value, row.color, DT_RIGHT);
-        }
-        unsafe {
-            SelectObject(self.dc, original_font);
-            GdiFlush();
-        }
-        // GDI writes RGB without preserving the DIB's alpha byte.
-        let pixels = unsafe { slice::from_raw_parts_mut(self.pixels, width * height) };
-        restore_card_alpha(pixels, width, height);
+        Ok(Self {
+            dc,
+            bitmap,
+            original_bitmap,
+            pixels: pixels.cast(),
+        })
     }
 }
 
-impl Drop for CardSurface {
+impl Drop for DibSurface {
     fn drop(&mut self) {
         unsafe {
             if !self.original_bitmap.is_null() {
                 SelectObject(self.dc, self.original_bitmap);
             }
             DeleteDC(self.dc);
-            for object in [self.bitmap, self.label_font, self.value_font] {
+            if !self.bitmap.is_null() {
+                DeleteObject(self.bitmap);
+            }
+        }
+    }
+}
+
+struct CardSurface {
+    out: DibSurface,
+    mask: DibSurface,
+    out_dc: HDC,
+    label_font: HGDIOBJ,
+    value_font: HGDIOBJ,
+    font_size: u8,
+}
+
+impl CardSurface {
+    fn new() -> io::Result<Self> {
+        let out = DibSurface::new(MAX_WIDTH, MAX_HEIGHT)?;
+        let mask = DibSurface::new(MAX_WIDTH, MAX_HEIGHT)?;
+        unsafe {
+            SetBkMode(mask.dc, TRANSPARENT as i32);
+            SetTextColor(mask.dc, colorref((255, 255, 255)));
+        }
+        let default_size = 13;
+        let label_font = create_font(i32::from(default_size - 1), FW_MEDIUM)?;
+        let value_font = create_font(i32::from(default_size), FW_SEMIBOLD)?;
+        let out_dc = out.dc;
+        Ok(Self {
+            out,
+            mask,
+            out_dc,
+            label_font,
+            value_font,
+            font_size: default_size,
+        })
+    }
+
+    fn ensure_fonts(&mut self, font_size: u8) -> io::Result<()> {
+        if self.font_size == font_size {
+            return Ok(());
+        }
+        let label_size = i32::from(font_size.saturating_sub(1).max(9));
+        let value_size = i32::from(font_size);
+        let new_label = create_font(label_size, FW_MEDIUM)?;
+        let new_value = match create_font(value_size, FW_SEMIBOLD) {
+            Ok(font) => font,
+            Err(err) => {
+                unsafe { DeleteObject(new_label) };
+                return Err(err);
+            }
+        };
+        let old_label = std::mem::replace(&mut self.label_font, new_label);
+        let old_value = std::mem::replace(&mut self.value_font, new_value);
+        self.font_size = font_size;
+        unsafe {
+            if !old_label.is_null() {
+                DeleteObject(old_label);
+            }
+            if !old_value.is_null() {
+                DeleteObject(old_value);
+            }
+        }
+        Ok(())
+    }
+
+    fn measure_width(&self, font: HGDIOBJ, text: &str) -> i32 {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        if wide.is_empty() {
+            return 0;
+        }
+        let mut sz = SIZE::default();
+        unsafe {
+            let prev = SelectObject(self.mask.dc, font);
+            let ok = GetTextExtentPoint32W(self.mask.dc, wide.as_ptr(), wide.len() as i32, &mut sz);
+            SelectObject(self.mask.dc, prev);
+            if ok != 0 { sz.cx } else { 0 }
+        }
+    }
+
+    fn draw_masked_text(
+        &mut self,
+        bounds: (usize, usize),
+        rect: RECT,
+        text: &str,
+        spec: TextDrawSpec,
+    ) {
+        let (width, height) = bounds;
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        if wide.is_empty() {
+            return;
+        }
+        let stride = MAX_WIDTH as usize;
+        let x0 = rect.left.clamp(0, width as i32) as usize;
+        let x1 = rect.right.clamp(0, width as i32) as usize;
+        let y0 = rect.top.clamp(0, height as i32) as usize;
+        let y1 = rect.bottom.clamp(0, height as i32) as usize;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+
+        let mask_slice =
+            unsafe { slice::from_raw_parts_mut(self.mask.pixels, stride * MAX_HEIGHT as usize) };
+        for y in y0..y1 {
+            mask_slice[y * stride + x0..y * stride + x1].fill(0);
+        }
+
+        let mut draw_rect = rect;
+        unsafe {
+            let prev = SelectObject(self.mask.dc, spec.font);
+            SetTextColor(self.mask.dc, colorref((255, 255, 255)));
+            DrawTextW(
+                self.mask.dc,
+                wide.as_ptr(),
+                wide.len() as i32,
+                &mut draw_rect,
+                spec.alignment | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            );
+            SelectObject(self.mask.dc, prev);
+            GdiFlush();
+        }
+
+        let out_slice =
+            unsafe { slice::from_raw_parts_mut(self.out.pixels, stride * MAX_HEIGHT as usize) };
+        let mask_slice =
+            unsafe { slice::from_raw_parts(self.mask.pixels, stride * MAX_HEIGHT as usize) };
+        composite_text_mask(
+            out_slice,
+            mask_slice,
+            stride,
+            width,
+            height,
+            rect,
+            spec.rgb,
+            spec.with_shadow,
+        );
+    }
+
+    fn draw_single_line(
+        &mut self,
+        font_size: u8,
+        bg_alpha: u8,
+        segments: &[OsdSegment],
+    ) -> (i32, i32) {
+        let pad_x = 11;
+        let height = (i32::from(font_size) + 12).clamp(22, MAX_HEIGHT);
+        let tag_gap = 4;
+        let sep_gap = 14;
+        let div_w = self.measure_width(self.label_font, "|").max(4);
+
+        let measured: Vec<(i32, i32)> = segments
+            .iter()
+            .map(|seg| {
+                (
+                    self.measure_width(self.label_font, seg.tag),
+                    self.measure_width(self.value_font, &seg.value),
+                )
+            })
+            .collect();
+
+        let content_width: i32 = measured
+            .iter()
+            .enumerate()
+            .map(|(i, (tw, vw))| {
+                let sep = if i > 0 { sep_gap + div_w } else { 0 };
+                sep + *tw + if *tw > 0 { tag_gap } else { 0 } + *vw + 2
+            })
+            .sum();
+        let width = (pad_x * 2 + content_width).clamp(64, MAX_WIDTH);
+        let with_shadow = bg_alpha < 128;
+        let bounds = (width as usize, height as usize);
+
+        let stride = MAX_WIDTH as usize;
+        let out_slice =
+            unsafe { slice::from_raw_parts_mut(self.out.pixels, stride * MAX_HEIGHT as usize) };
+        fill_card_background(out_slice, stride, bounds.0, bounds.1, bg_alpha);
+
+        let mut x = pad_x;
+        for (i, (seg, &(tw, vw))) in segments.iter().zip(&measured).enumerate() {
+            if i > 0 {
+                x += sep_gap / 2;
+                let div_rect = text_rect(x, 0, (x + div_w).min(width), height);
+                self.draw_masked_text(
+                    bounds,
+                    div_rect,
+                    "|",
+                    TextDrawSpec {
+                        font: self.label_font,
+                        rgb: (110, 110, 118),
+                        alignment: 0,
+                        with_shadow,
+                    },
+                );
+                x += div_w + sep_gap / 2;
+            }
+            if tw > 0 {
+                let tag_rect = text_rect(x, 0, (x + tw + 2).min(width), height);
+                self.draw_masked_text(
+                    bounds,
+                    tag_rect,
+                    seg.tag,
+                    TextDrawSpec {
+                        font: self.label_font,
+                        rgb: MUTED_RGB,
+                        alignment: 0,
+                        with_shadow,
+                    },
+                );
+                x += tw + tag_gap;
+            }
+            let val_rect = text_rect(x, 0, (x + vw + 3).min(width), height);
+            self.draw_masked_text(
+                bounds,
+                val_rect,
+                &seg.value,
+                TextDrawSpec {
+                    font: self.value_font,
+                    rgb: color_tuple(seg.color),
+                    alignment: 0,
+                    with_shadow,
+                },
+            );
+            x += vw + 2;
+        }
+        (width, height)
+    }
+
+    fn draw_stacked(&mut self, font_size: u8, bg_alpha: u8, rows: &[OsdRow]) -> (i32, i32) {
+        let pad_x = 12;
+        let pad_y = 7;
+        let col_gap = 18;
+        let row_height = i32::from(font_size) + 7;
+
+        let mut max_label = 0;
+        let mut max_value = 0;
+        for row in rows {
+            max_label = max_label.max(self.measure_width(self.label_font, row.label));
+            max_value = max_value.max(self.measure_width(self.value_font, &row.value));
+        }
+
+        let width =
+            (pad_x * 2 + max_label + col_gap + max_value + 4).clamp(MIN_STACKED_WIDTH, MAX_WIDTH);
+        let row_count = rows.len().max(1) as i32;
+        let height = (pad_y * 2 + row_count * row_height).clamp(24, MAX_HEIGHT);
+        let with_shadow = bg_alpha < 128;
+        let bounds = (width as usize, height as usize);
+
+        let stride = MAX_WIDTH as usize;
+        let out_slice =
+            unsafe { slice::from_raw_parts_mut(self.out.pixels, stride * MAX_HEIGHT as usize) };
+        fill_card_background(out_slice, stride, bounds.0, bounds.1, bg_alpha);
+
+        if rows.is_empty() {
+            let rect = text_rect(pad_x, pad_y, width - pad_x, height - pad_y);
+            self.draw_masked_text(
+                bounds,
+                rect,
+                "--",
+                TextDrawSpec {
+                    font: self.label_font,
+                    rgb: MUTED_RGB,
+                    alignment: 0,
+                    with_shadow,
+                },
+            );
+            return (width, height);
+        }
+
+        let split = pad_x + max_label + 4;
+        for (index, row) in rows.iter().enumerate() {
+            let top = pad_y + index as i32 * row_height;
+            let label = text_rect(pad_x, top, split.min(width - pad_x), top + row_height);
+            let value = text_rect(
+                split.min(width - pad_x),
+                top,
+                width - pad_x,
+                top + row_height,
+            );
+            self.draw_masked_text(
+                bounds,
+                label,
+                row.label,
+                TextDrawSpec {
+                    font: self.label_font,
+                    rgb: MUTED_RGB,
+                    alignment: 0,
+                    with_shadow,
+                },
+            );
+            self.draw_masked_text(
+                bounds,
+                value,
+                &row.value,
+                TextDrawSpec {
+                    font: self.value_font,
+                    rgb: color_tuple(row.color),
+                    alignment: DT_RIGHT,
+                    with_shadow,
+                },
+            );
+        }
+        (width, height)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TextDrawSpec {
+    font: HGDIOBJ,
+    rgb: (u8, u8, u8),
+    alignment: u32,
+    with_shadow: bool,
+}
+
+impl Drop for CardSurface {
+    fn drop(&mut self) {
+        unsafe {
+            for object in [self.label_font, self.value_font] {
                 if !object.is_null() {
                     DeleteObject(object);
                 }
             }
         }
     }
+}
+
+fn color_tuple(c: COLORREF) -> (u8, u8, u8) {
+    (
+        (c & 0xff) as u8,
+        ((c >> 8) & 0xff) as u8,
+        ((c >> 16) & 0xff) as u8,
+    )
 }
 
 fn create_font(height: i32, weight: u32) -> io::Result<HGDIOBJ> {
@@ -660,33 +1151,19 @@ fn text_rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
     }
 }
 
-fn draw_text(dc: HDC, text: &str, mut rect: RECT, color: COLORREF, alignment: u32) {
-    let text: Vec<u16> = text.encode_utf16().collect();
-    if !text.is_empty() {
-        unsafe {
-            SetTextColor(dc, color);
-            DrawTextW(
-                dc,
-                text.as_ptr(),
-                text.len() as i32,
-                &mut rect,
-                alignment | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
-            );
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn visible_rows_follow_config_order_and_caller_data_overrides_etw() {
+    fn visible_rows_and_single_line_omit_profile_and_follow_toggles() {
         let config = OsdConfig {
+            show_profile: true,
             show_power_source: true,
             ..OsdConfig::default()
         };
         let metrics = OsdMetrics {
+            profile_name: "Brutal".into(),
             fps: Some(118.0),
             cpu_temp_c: Some(68.4),
             power_w: Some(34.8),
@@ -710,16 +1187,31 @@ mod tests {
             pairs,
             [
                 ("FPS", "118"),
-                ("Frametime", "8.5 ms  |  1% 92"),
+                ("Frametime", "8.5 ms | 1% 92"),
                 ("CPU temp", "68.4 C"),
                 ("Power draw", "34.8 W"),
                 ("CPU speed", "3950 / 4420 MHz"),
-                ("CPU usage", "42.5 %"),
+                ("CPU usage", "42.5%"),
                 ("Power source", "Battery 64%"),
             ]
         );
-        let live_fps = format_osd_rows(&config, &OsdMetrics::default(), Some(etw));
-        assert_eq!(live_fps[0].value, "110");
+        let segments = format_single_line_segments(&config, &OsdMetrics::default(), Some(etw));
+        let seg_pairs: Vec<_> = segments
+            .iter()
+            .map(|seg| (seg.tag, seg.value.as_str()))
+            .collect();
+        assert_eq!(
+            seg_pairs,
+            [
+                ("FPS", "110"),
+                ("FT", "8.5ms 1% 92"),
+                ("CPU", "--"),
+                ("PWR", "--"),
+                ("CLK", "--"),
+                ("USE", "--"),
+                ("PWR", "BAT"),
+            ]
+        );
     }
 
     #[test]
@@ -756,6 +1248,10 @@ mod tests {
         assert_eq!(rows[0].value, "16.7 ms");
         assert_eq!(rows[1].value, "4200 MHz");
         assert_eq!(rows[2].value, "Battery");
+
+        let segments = format_single_line_segments(&config, &metrics, None);
+        assert_eq!(segments[1].value, "4.2GHz");
+        assert_eq!(segments[2].value, "BAT");
     }
 
     #[test]
@@ -769,11 +1265,15 @@ mod tests {
                 format_osd_rows(&OsdConfig::default(), &metrics, None)[2].color,
                 expected
             );
+            assert_eq!(
+                format_single_line_segments(&OsdConfig::default(), &metrics, None)[2].color,
+                expected
+            );
         }
     }
 
     #[test]
-    fn anchors_all_four_corners_inside_an_offset_work_area() {
+    fn anchors_all_six_positions_inside_an_offset_work_area() {
         let area = RECT {
             left: -100,
             top: 50,
@@ -782,8 +1282,10 @@ mod tests {
         };
         for (corner, x, y) in [
             (OsdCorner::TopLeft, -84, 66),
+            (OsdCorner::TopCenter, 240, 66),
             (OsdCorner::TopRight, 564, 66),
             (OsdCorner::BottomLeft, -84, 534),
+            (OsdCorner::BottomCenter, 240, 534),
             (OsdCorner::BottomRight, 564, 534),
         ] {
             let rect = compute_overlay_rect(area, 320, 100, corner, 16);
@@ -810,37 +1312,55 @@ mod tests {
     }
 
     #[test]
-    fn restores_gdi_text_alpha_without_coloring_the_transparent_inset() {
-        let mut pixels = [0; 20];
-        pixels[6] = BORDER;
-        pixels[7] = 0x00d0_d1d2;
-        pixels[8] = CHARCOAL;
-        pixels[12] = 0x0014_1416;
-        restore_card_alpha(&mut pixels, 5, 4);
-        assert_eq!(
-            pixels,
-            [
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                BORDER,
-                0xffd0_d1d2,
-                CHARCOAL,
-                0,
-                0,
-                0xff00_0000,
-                CHARCOAL,
-                0xff00_0000,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-            ]
+    fn composites_transparent_shadowed_and_translucent_text_with_stride() {
+        let stride = 8;
+        let width = 5;
+        let height = 4;
+        let mut out = vec![0u32; stride * height];
+        let mut mask = vec![0u32; stride * height];
+        mask[stride + 1] = 0x00ff_ffff;
+
+        // 0% background opacity: transparent everywhere except shadowed glyph.
+        fill_card_background(&mut out, stride, width, height, 0);
+        composite_text_mask(
+            &mut out,
+            &mask,
+            stride,
+            width,
+            height,
+            RECT {
+                left: 0,
+                top: 0,
+                right: 5,
+                bottom: 4,
+            },
+            TEXT_RGB,
+            true,
         );
+        assert_eq!(out[0], 0);
+        assert_eq!(out[stride + 1], premultiply(TEXT_RGB, 255));
+        assert_eq!(out[2 * stride + 2], premultiply(SHADOW_RGB, 215));
+
+        // 70% background: keeps card border/fill translucent while glyph is solid alpha.
+        let bg_alpha = (70_u32 * 255 / 100) as u8;
+        fill_card_background(&mut out, stride, width, height, bg_alpha);
+        composite_text_mask(
+            &mut out,
+            &mask,
+            stride,
+            width,
+            height,
+            RECT {
+                left: 0,
+                top: 0,
+                right: 5,
+                bottom: 4,
+            },
+            TEXT_RGB,
+            false,
+        );
+        assert_eq!(out[0], premultiply(BORDER_RGB, bg_alpha + 36));
+        assert_eq!(out[stride + 2], premultiply(BG_RGB, bg_alpha));
+        assert_eq!(out[stride + 1], premultiply(TEXT_RGB, 255));
     }
 }

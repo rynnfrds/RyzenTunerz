@@ -180,7 +180,8 @@ pub fn normalize_config(config: &mut RyzenTunerzConfig) {
         config.active_profile_id = "oem_default".into();
     }
     normalize_adaptive(&mut config.adaptive);
-    config.osd.opacity_percent = config.osd.opacity_percent.clamp(30, 100);
+    config.osd.opacity_percent = config.osd.opacity_percent.min(100);
+    config.osd.font_size = config.osd.font_size.clamp(10, 20);
     config.osd.refresh_ms = config.osd.refresh_ms.clamp(250, 5000);
     let automation = &mut config.power_automation;
     automation.low_battery_threshold_percent =
@@ -235,7 +236,8 @@ mod tests {
         assert_eq!(cfg.hotkeys, defaults.hotkeys);
         assert_eq!(cfg.watchdog, defaults.watchdog);
 
-        cfg.osd.opacity_percent = 1;
+        cfg.osd.opacity_percent = 0;
+        cfg.osd.font_size = 4;
         cfg.osd.refresh_ms = 10_000;
         cfg.power_automation.low_battery_threshold_percent = 100;
         cfg.power_automation.dc_profile_id = None;
@@ -243,7 +245,8 @@ mod tests {
         cfg.hotkeys.profile_eco = Some("  Ctrl+F2  ".into());
         cfg.hotkeys.toggle_osd = Some("  ".into());
         normalize_config(&mut cfg);
-        assert_eq!(cfg.osd.opacity_percent, 30);
+        assert_eq!(cfg.osd.opacity_percent, 0);
+        assert_eq!(cfg.osd.font_size, 10);
         assert_eq!(cfg.osd.refresh_ms, 5000);
         assert_eq!(cfg.power_automation.low_battery_threshold_percent, 50);
         assert_eq!(cfg.watchdog.interval_s, 5);

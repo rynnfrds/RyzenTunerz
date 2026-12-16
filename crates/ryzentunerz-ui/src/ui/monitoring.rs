@@ -169,14 +169,28 @@ impl Workspace {
                 });
                 ui.checkbox(&mut config.enabled, "Show overlay on screen");
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Corner");
+                    label_with_tip(
+                        ui,
+                        "Layout",
+                        "Overlay Layout: Single line renders a slim horizontal monitoring bar; Stacked shows a compact vertical list without a title bar.",
+                    );
+                    for layout in [OsdLayout::SingleLine, OsdLayout::Stacked] {
+                        ui.selectable_value(&mut config.layout, layout, layout.display_name());
+                    }
+                    label_with_tip(
+                        ui,
+                        "Position",
+                        "Screen Anchor: Places the overlay along the top or bottom edge of your primary work area.",
+                    );
                     egui::ComboBox::from_id_salt("osd corner")
                         .selected_text(config.corner.display_name())
                         .show_ui(ui, |ui| {
                             for corner in [
                                 OsdCorner::TopLeft,
+                                OsdCorner::TopCenter,
                                 OsdCorner::TopRight,
                                 OsdCorner::BottomLeft,
+                                OsdCorner::BottomCenter,
                                 OsdCorner::BottomRight,
                             ] {
                                 ui.selectable_value(
@@ -186,9 +200,25 @@ impl Workspace {
                                 );
                             }
                         });
-                    ui.label("Opacity");
+                });
+                ui.horizontal_wrapped(|ui| {
+                    label_with_tip(
+                        ui,
+                        "Text size",
+                        "Overlay Text Size: Scales the Bahnschrift overlay font from 10 px to 20 px.",
+                    );
                     ui.add(
-                        egui::Slider::new(&mut config.opacity_percent, 30..=100)
+                        egui::Slider::new(&mut config.font_size, 10..=20)
+                            .clamping(egui::SliderClamping::Edits)
+                            .suffix(" px"),
+                    );
+                    label_with_tip(
+                        ui,
+                        "Background opacity",
+                        "Background Opacity: 0% hides the background card completely for floating shadowed text; higher values add a dark translucent backing.",
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut config.opacity_percent, 0..=100)
                             .clamping(egui::SliderClamping::Edits)
                             .suffix(" %"),
                     );
@@ -207,7 +237,6 @@ impl Workspace {
                     cols[0].checkbox(&mut config.show_power, "Power draw");
                     cols[1].checkbox(&mut config.show_cpu_clock, "CPU speed");
                     cols[1].checkbox(&mut config.show_cpu_usage, "CPU usage");
-                    cols[1].checkbox(&mut config.show_profile, "Active profile");
                     cols[1].checkbox(&mut config.show_power_source, "Power source");
                 });
                 let dirty = config != *current;

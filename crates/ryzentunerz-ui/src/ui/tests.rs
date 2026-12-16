@@ -330,3 +330,44 @@ fn installs_system_bahnschrift_font_when_present() {
         assert!(!output.shapes.is_empty());
     }
 }
+
+#[test]
+fn rule_editor_app_file_controls_do_not_overlap_match_mode() {
+    let ctx = egui::Context::default();
+    install_fonts(&ctx);
+    let snapshot = demo();
+    let mut screen = Workspace {
+        page: Page::Rules,
+        rule: Some(AppRule::default()),
+        ..Default::default()
+    };
+    let mut last = None;
+    for _ in 0..3 {
+        last = Some(frame(&ctx, &mut screen, &snapshot, None));
+    }
+    let output = last.unwrap();
+    let pick_bottom = output
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Pick running app..." => {
+                Some(t.pos.y + t.galley.size().y)
+            }
+            _ => None,
+        })
+        .next()
+        .expect("Pick running app button text rendered");
+    let filename_top = output
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Filename" => Some(t.pos.y),
+            _ => None,
+        })
+        .next()
+        .expect("Filename radio label rendered");
+    assert!(
+        pick_bottom < filename_top,
+        "Pick running app bottom ({pick_bottom}) overlaps Filename top ({filename_top})"
+    );
+}
