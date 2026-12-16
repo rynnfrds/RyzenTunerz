@@ -165,12 +165,14 @@ unsafe extern "system" fn foreground(
     let Some(tx) = HOOKS.with_borrow(|hooks| hooks.get(&hook).cloned()) else {
         return;
     };
-    let Some(pid) = window_pid(hwnd) else {
-        return;
-    };
-    let (exe_name, full_path) = process_image(pid).unwrap_or_default();
+    send_foreground(&tx, hwnd);
+}
+
+fn send_foreground(tx: &Sender<SystemEvent>, hwnd: HWND) {
+    let pid = window_pid(hwnd);
+    let (exe_name, full_path) = pid.and_then(process_image).unwrap_or_default();
     let _ = tx.send(SystemEvent::ForegroundAppChanged {
-        pid,
+        pid: pid.unwrap_or(0),
         exe_name,
         full_path,
     });
@@ -281,6 +283,7 @@ pub fn install_foreground_hook(tx: Sender<SystemEvent>) -> ForegroundHookGuard {
         )
     };
     if !hook.is_null() {
+        send_foreground(&tx, unsafe { GetForegroundWindow() });
         HOOKS.with_borrow_mut(|hooks| hooks.insert(hook, tx));
     }
     ForegroundHookGuard(hook)

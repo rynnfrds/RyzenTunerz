@@ -371,3 +371,51 @@ fn rule_editor_app_file_controls_do_not_overlap_match_mode() {
         "Pick running app bottom ({pick_bottom}) overlaps Filename top ({filename_top})"
     );
 }
+
+#[test]
+fn rule_editor_boost_controls_fit_at_920_pixels() {
+    let ctx = egui::Context::default();
+    install_fonts(&ctx);
+    let snapshot = demo();
+    let mut screen = Workspace {
+        page: Page::Rules,
+        rule: Some(AppRule::default()),
+        ..Default::default()
+    };
+    for _ in 0..2 {
+        frame(&ctx, &mut screen, &snapshot, None);
+    }
+    let output = frame(&ctx, &mut screen, &snapshot, None);
+    let controls = [
+        "Temporary boost (while app is focused)",
+        "Process priority",
+        "Unchanged",
+        "Disable core parking",
+        "High-precision timer (1 ms)",
+    ];
+    let bounds: Vec<_> = controls
+        .iter()
+        .map(|label| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == *label => {
+                        let bounds = egui::Rect::from_min_size(text.pos, text.galley.size());
+                        assert!(bounds.right() <= 920.0, "{label} overflows: {bounds:?}");
+                        Some(bounds)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("Missing boost control: {label}"))
+        })
+        .collect();
+    for (index, rect) in bounds.iter().enumerate() {
+        for other in &bounds[index + 1..] {
+            assert!(
+                !rect.intersects(*other),
+                "overlapping boost labels: {rect:?}, {other:?}"
+            );
+        }
+    }
+}
