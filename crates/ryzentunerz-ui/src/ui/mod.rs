@@ -42,7 +42,10 @@ pub fn run() -> eframe::Result<()> {
     eframe::run_native(
         "RyzenTunerz",
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, mode, endpoint)))),
+        Box::new(move |cc| {
+            install_fonts(&cc.egui_ctx);
+            Ok(Box::new(App::new(&cc.egui_ctx, mode, endpoint)))
+        }),
     )
 }
 

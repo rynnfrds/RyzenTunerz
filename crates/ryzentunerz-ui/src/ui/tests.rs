@@ -43,6 +43,7 @@ fn frame(
 #[test]
 fn all_pages_render_headlessly_in_both_themes_and_power_only() {
     let ctx = egui::Context::default();
+    install_fonts(&ctx);
     let mut overflows = vec![];
     for theme in [ThemeMode::Dark, ThemeMode::Light] {
         apply_theme(&ctx, theme);
@@ -217,4 +218,17 @@ fn readback_status_badge_stays_single_line() {
     assert!(has_friendly_name);
     assert!(!rows.is_empty());
     assert!(rows.into_iter().all(|count| count == 1));
+}
+
+#[test]
+fn installs_system_bahnschrift_font_when_present() {
+    let ctx = egui::Context::default();
+    let installed = install_fonts(&ctx);
+    if std::path::Path::new(r"C:\Windows\Fonts\bahnschrift.ttf").is_file() {
+        assert!(installed);
+        let snapshot = demo();
+        let mut screen = Workspace::default();
+        let output = frame(&ctx, &mut screen, &snapshot, None);
+        assert!(!output.shapes.is_empty());
+    }
 }

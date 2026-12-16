@@ -50,6 +50,45 @@ pub fn colors(ui: &Ui) -> Palette {
     palette(ui.visuals().dark_mode)
 }
 
+fn system_bahnschrift_path() -> Option<std::path::PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(windir) = std::env::var_os("WINDIR") {
+        candidates.push(
+            std::path::PathBuf::from(windir)
+                .join("Fonts")
+                .join("bahnschrift.ttf"),
+        );
+    }
+    candidates.push(std::path::PathBuf::from(
+        r"C:\Windows\Fonts\bahnschrift.ttf",
+    ));
+    candidates.into_iter().find(|path| path.is_file())
+}
+
+pub fn install_fonts(ctx: &Context) -> bool {
+    let Some(path) = system_bahnschrift_path() else {
+        return false;
+    };
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    if bytes.is_empty() {
+        return false;
+    }
+    let data = FontData::from_owned(bytes);
+    let mut fonts = FontDefinitions::default();
+    fonts
+        .font_data
+        .insert("bahnschrift".into(), std::sync::Arc::new(data));
+    fonts
+        .families
+        .entry(FontFamily::Proportional)
+        .or_default()
+        .insert(0, "bahnschrift".into());
+    ctx.set_fonts(fonts);
+    true
+}
+
 pub fn apply_theme(ctx: &Context, mode: ThemeMode) {
     let dark = mode == ThemeMode::Dark;
     ctx.set_theme(if dark { Theme::Dark } else { Theme::Light });
