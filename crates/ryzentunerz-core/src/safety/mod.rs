@@ -1,1 +1,466 @@
-// Hardware safety, validation, OEM snapshot, and readback verification module (owned by Codex-1).
+use crate::backend::{BackendError, HardwareBackend, TuningParamCommand};
+use ryzentunerz_common::{
+    ApplyParamStatus, Capabilities, CpuPowerHint, HardwareInfo, OemSnapshot, OemSnapshotSource,
+    ParamReadback, RequestedVsActual, TuningParams, UserConsent, WindowsPowerConfig,
+};
+use std::time::{SystemTime, UNIX_EPOCH};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum SafetyError {
+    #[error("{name} must be within {min}..={max}, got {value}")]
+    OutOfRange {
+        name: &'static str,
+        min: i64,
+        max: i64,
+        value: i64,
+    },
+    #[error("Power limits must satisfy STAPM <= slow PPT <= fast PPT")]
+    InvalidHierarchy,
+    #[error("OEM snapshot does not match this CPU")]
+    SnapshotMismatch,
+    #[error("Backend CPU family does not match detected hardware")]
+    FamilyMismatch,
+    #[error(transparent)]
+    Backend(#[from] BackendError),
+}
+
+fn bound(name: &'static str, value: i64, min: i64, max: i64) -> Result<(), SafetyError> {
+    if !(min..=max).contains(&value) {
+        return Err(SafetyError::OutOfRange {
+            name,
+            min,
+            max,
+            value,
+        });
+    }
+    Ok(())
+}
+
+pub fn encode_coall(offset: i32) -> Result<u32, SafetyError> {
+    bound("co_all_core", offset.into(), -30, 0)?;
+    Ok(if offset == 0 {
+        0
+    } else {
+        0x10_0000u32 - (-offset) as u32
+    })
+}
+
+fn hierarchy(stapm: Option<u32>, slow: Option<u32>, fast: Option<u32>) -> Result<(), SafetyError> {
+    let mut prev = 0;
+    for limit in [stapm, slow, fast].into_iter().flatten() {
+        if limit < prev {
+            return Err(SafetyError::InvalidHierarchy);
+        }
+        prev = limit;
+    }
+    Ok(())
+}
+
+struct Request {
+    name: &'static str,
+    unit: &'static str,
+    value: f64,
+    cmd: TuningParamCommand,
+    supported: bool,
+    consented: bool,
+    read: fn(&TuningParams) -> Option<f64>,
+}
+
+impl Request {
+    fn fits_limits(&self, current: &TuningParams) -> bool {
+        use TuningParamCommand::*;
+        let (stapm, slow, fast) = (
+            current.stapm_limit_mw,
+            current.slow_limit_mw,
+            current.fast_limit_mw,
+        );
+        match self.cmd {
+            StapmLimitMw(v) => hierarchy(Some(v), slow, fast),
+            SlowLimitMw(v) => hierarchy(stapm, Some(v), fast),
+            FastLimitMw(v) => hierarchy(stapm, slow, Some(v)),
+            _ => return true,
+        }
+        .is_ok()
+    }
+
+    fn matches(&self, value: f64) -> bool {
+        // PM power limits can be quantized to tenths of a watt.
+        let tolerance = if self.unit == "mW" { 100. } else { 0. };
+        (self.value - value).abs() <= tolerance
+    }
+}
+
+fn hint_value(h: CpuPowerHint) -> f64 {
+    match h {
+        CpuPowerHint::PowerSaving => 0.,
+        CpuPowerHint::MaxPerformance => 1.,
+    }
+}
+
+// Build the complete, bounds-checked list before the first write. Both validation
+// warnings and execution use this list so their capability and consent gates agree.
+fn requests(
+    p: &TuningParams,
+    info: &HardwareInfo,
+    c: &Capabilities,
+    consent: &UserConsent,
+) -> Result<Vec<Request>, SafetyError> {
+    use TuningParamCommand::*;
+    let mut result = Vec::new();
+    let ppt = info.family.max_safe_ppt_mw();
+    macro_rules! add {
+        ($field:ident,$unit:literal,$min:expr,$max:expr,$cmd:ident,$cap:ident,$allowed:expr) => {
+            if let Some(v) = p.$field {
+                bound(stringify!($field), v.into(), $min, i64::from($max))?;
+                result.push(Request {
+                    name: stringify!($field),
+                    unit: $unit,
+                    value: v.into(),
+                    cmd: $cmd(v),
+                    supported: c.$cap,
+                    consented: $allowed,
+                    read: |a| a.$field.map(f64::from),
+                });
+            }
+        };
+    }
+    add!(
+        stapm_limit_mw,
+        "mW",
+        8000,
+        info.family.max_safe_stapm_mw(),
+        StapmLimitMw,
+        stapm_limit,
+        true
+    );
+    add!(
+        slow_limit_mw,
+        "mW",
+        8000,
+        ppt,
+        SlowLimitMw,
+        slow_limit,
+        true
+    );
+    add!(
+        fast_limit_mw,
+        "mW",
+        8000,
+        ppt,
+        FastLimitMw,
+        fast_limit,
+        true
+    );
+    hierarchy(p.stapm_limit_mw, p.slow_limit_mw, p.fast_limit_mw)?;
+    add!(tctl_temp_c, "°C", 50, 100, TctlTempC, tctl_temp, true);
+    add!(stapm_time_s, "s", 1, 900, StapmTimeS, stapm_time, true);
+    add!(slow_time_s, "s", 1, 900, SlowTimeS, slow_time, true);
+    add!(
+        igpu_clock_mhz,
+        "MHz",
+        200,
+        3000,
+        GfxClkMhz,
+        igpu_clock,
+        consent.igpu_clock_accepted
+    );
+    if let Some(offset) = p.co_all_core {
+        result.push(Request {
+            name: "co_all_core",
+            unit: "steps",
+            value: offset.into(),
+            cmd: CoAllCoreEncoded(encode_coall(offset)?),
+            supported: c.curve_optimizer_all_core,
+            consented: consent.curve_optimizer_accepted,
+            read: |a| a.co_all_core.map(f64::from),
+        });
+    }
+    if let Some(hint) = p.cpu_boost_hint {
+        let (cmd, supported) = match hint {
+            CpuPowerHint::PowerSaving => (PowerSaving, c.power_saving_hint),
+            CpuPowerHint::MaxPerformance => (MaxPerformance, c.max_performance_hint),
+        };
+        result.push(Request {
+            name: "cpu_boost_hint",
+            unit: "",
+            value: hint_value(hint),
+            cmd,
+            supported,
+            consented: true,
+            read: |a| a.cpu_boost_hint.map(hint_value),
+        });
+    }
+    Ok(result)
+}
+
+fn warnings(requests: &[Request]) -> Vec<String> {
+    requests
+        .iter()
+        .filter_map(|r| {
+            if !r.supported {
+                Some(format!("{} unsupported on this backend", r.name))
+            } else if !r.consented {
+                Some(format!("{} requires explicit consent", r.name))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+pub fn validate_tuning_params(
+    params: &TuningParams,
+    info: &HardwareInfo,
+    caps: &Capabilities,
+    consent: &UserConsent,
+) -> Result<Vec<String>, SafetyError> {
+    Ok(warnings(&requests(params, info, caps, consent)?))
+}
+
+fn now() -> std::time::Duration {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+}
+
+fn limits(backend: &mut dyn HardwareBackend) -> Result<TuningParams, BackendError> {
+    backend.refresh_table()?;
+    backend.read_current_limits()
+}
+
+pub fn capture_oem_snapshot(
+    backend: &mut dyn HardwareBackend,
+    info: &HardwareInfo,
+    win_power: WindowsPowerConfig,
+) -> OemSnapshot {
+    let actual = limits(backend).ok().filter(|p| {
+        backend.family() == info.family
+            && p.stapm_limit_mw.is_some()
+            && p.fast_limit_mw.is_some()
+            && p.slow_limit_mw.is_some()
+            && validate_tuning_params(p, info, &Capabilities::default(), &UserConsent::default())
+                .is_ok()
+    });
+    let verified = actual.is_some();
+    let tuning = actual.unwrap_or_else(|| {
+        let baseline = Some(info.family.conservative_baseline_mw(&info.brand_name));
+        TuningParams {
+            stapm_limit_mw: baseline,
+            slow_limit_mw: baseline,
+            fast_limit_mw: baseline,
+            ..Default::default()
+        }
+    });
+    OemSnapshot {
+        captured_at_unix_s: now().as_secs(),
+        cpu_brand: info.brand_name.clone(),
+        family: info.family,
+        source: if verified {
+            OemSnapshotSource::HardwarePmTable
+        } else {
+            OemSnapshotSource::FamilyRatedFallback
+        },
+        tuning,
+        windows_power: win_power,
+        verified,
+    }
+}
+
+fn rejection_status(error: &BackendError) -> ApplyParamStatus {
+    use ApplyParamStatus::*;
+    match error {
+        BackendError::SmuRejected => RejectedByFirmware,
+        BackendError::SmuUnsupported | BackendError::FamUnsupported => Unsupported,
+        _ => Failed,
+    }
+}
+
+pub fn apply_safe_tuning(
+    backend: &mut dyn HardwareBackend,
+    profile_id: &str,
+    params: &TuningParams,
+    info: &HardwareInfo,
+    caps: &Capabilities,
+    consent: &UserConsent,
+) -> Result<RequestedVsActual, SafetyError> {
+    use ApplyParamStatus::*;
+    let mut pending = requests(params, info, caps, consent)?;
+    if backend.family() != info.family && backend.status().available {
+        return Err(SafetyError::FamilyMismatch);
+    }
+    let mut report = RequestedVsActual {
+        applied_at_unix_ms: now().as_millis() as u64,
+        profile_id: profile_id.into(),
+        warnings: warnings(&pending),
+        ..Default::default()
+    };
+    let mut before = TuningParams::default();
+    if pending.iter().any(|r| r.supported && r.unit == "mW") {
+        before = limits(backend)?;
+        // Partial profiles must also respect unchanged limits.
+        hierarchy(
+            params
+                .stapm_limit_mw
+                .filter(|_| caps.stapm_limit)
+                .or(before.stapm_limit_mw),
+            params
+                .slow_limit_mw
+                .filter(|_| caps.slow_limit)
+                .or(before.slow_limit_mw),
+            params
+                .fast_limit_mw
+                .filter(|_| caps.fast_limit)
+                .or(before.fast_limit_mw),
+        )?;
+        // Raise upper limits first, lower sustained power first.
+        pending.sort_by_key(|r| {
+            if r.unit != "mW" {
+                return 4;
+            }
+            let rank = match r.cmd {
+                TuningParamCommand::FastLimitMw(_) => 0,
+                TuningParamCommand::SlowLimitMw(_) => 1,
+                _ => 2,
+            };
+            if (r.read)(&before).is_some_and(|v| r.value > v) {
+                rank
+            } else {
+                3
+            }
+        });
+    }
+    let mut attempted = false;
+    for r in &pending {
+        let mut entry = ParamReadback {
+            name: r.name.into(),
+            requested: Some(r.value),
+            actual: None,
+            unit: r.unit.into(),
+            status: NotVerified,
+            detail: None,
+        };
+        if !r.supported {
+            entry.status = Unsupported;
+        } else if !r.consented {
+            entry.status = SkippedNoConsent;
+        } else {
+            // If this change depends on an earlier one, check that firmware really
+            // accepted the prerequisite before crossing the original limit.
+            if !r.fits_limits(&before) {
+                let refreshed = limits(backend);
+                let reason = match refreshed {
+                    Ok(actual) if r.fits_limits(&actual) => {
+                        before = actual;
+                        None
+                    }
+                    Ok(_) => Some("Conflicts with current firmware limits".to_owned()),
+                    Err(error) => Some(format!("Cannot verify prerequisite: {error}")),
+                };
+                if let Some(reason) = reason {
+                    entry.status = Failed;
+                    report.warnings.push(format!("{}: {reason}", r.name));
+                    entry.detail = Some(reason);
+                    report.entries.push(entry);
+                    continue;
+                }
+            }
+            attempted = true;
+            match backend.apply_param(r.cmd) {
+                Ok(()) => {}
+                Err(e) => {
+                    entry.status = rejection_status(&e);
+                    entry.detail = Some(e.to_string());
+                    let message = format!("{}: {e}", r.name);
+                    if matches!(
+                        e,
+                        BackendError::SmuRejected
+                            | BackendError::SmuUnsupported
+                            | BackendError::SmuTimeout
+                    ) {
+                        report.firmware_rejections.push(message);
+                    } else {
+                        report.warnings.push(message);
+                    }
+                }
+            }
+        }
+        report.entries.push(entry);
+    }
+    if attempted {
+        match limits(backend) {
+            Ok(actual) => {
+                for (r, e) in pending.iter().zip(&mut report.entries) {
+                    if r.supported && r.consented {
+                        e.actual = (r.read)(&actual);
+                    }
+                    if e.status != NotVerified {
+                        continue;
+                    }
+                    if let Some(v) = e.actual {
+                        e.status = if r.matches(v) {
+                            Applied
+                        } else {
+                            ClampedByFirmware
+                        };
+                    } else {
+                        e.detail = Some("No PM readback for this setting".into());
+                    }
+                }
+            }
+            Err(e) => report
+                .warnings
+                .push(format!("Could not verify applied limits: {e}")),
+        }
+    }
+    Ok(report)
+}
+
+pub fn detect_sleep_reset(
+    backend: &mut dyn HardwareBackend,
+    expected: &TuningParams,
+) -> Result<bool, SafetyError> {
+    let actual = limits(backend)?;
+    let info = HardwareInfo {
+        family: backend.family(),
+        ..Default::default()
+    };
+    let expected = requests(
+        expected,
+        &info,
+        &Capabilities::default(),
+        &UserConsent::default(),
+    )?;
+    Ok(expected
+        .iter()
+        .any(|r| (r.read)(&actual).is_some_and(|v| !r.matches(v))))
+}
+
+pub fn restore_oem_settings(
+    backend: &mut dyn HardwareBackend,
+    oem: &OemSnapshot,
+    info: &HardwareInfo,
+    caps: &Capabilities,
+) -> Result<RequestedVsActual, SafetyError> {
+    if info.family != oem.family || info.brand_name != oem.cpu_brand {
+        return Err(SafetyError::SnapshotMismatch);
+    }
+    let mut params = oem.tuning.clone();
+    // Restore cannot authorize an undervolt or force a sampled iGPU frequency.
+    params.co_all_core = caps.curve_optimizer_all_core.then_some(0);
+    params.igpu_clock_mhz = None;
+    let reset = UserConsent {
+        curve_optimizer_accepted: true,
+        igpu_clock_accepted: false,
+    };
+    let mut report = apply_safe_tuning(backend, "oem_default", &params, info, caps, &reset)?;
+    if !oem.verified || oem.source == OemSnapshotSource::FamilyRatedFallback {
+        report
+            .warnings
+            .push("Using conservative family baseline. OEM limits could not be verified.".into());
+    }
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests;

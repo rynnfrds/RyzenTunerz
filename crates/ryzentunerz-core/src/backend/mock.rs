@@ -1,0 +1,217 @@
+use super::*;
+use ryzentunerz_common::{CpuPowerHint, GpuAdapterInfo, GpuVendor, TelemetrySource};
+
+pub struct MockHardwareBackend {
+    oem: TuningParams,
+    current: TuningParams,
+    commands: Vec<TuningParamCommand>,
+    telemetry: TelemetrySnapshot,
+    pub reject_coall: bool,
+    pub simulate_firmware_clamp_mw: Option<u32>,
+    #[cfg(test)]
+    pub(crate) next_write_error: Option<BackendError>,
+}
+
+impl Default for MockHardwareBackend {
+    fn default() -> Self {
+        Self::with_oem_limits(TuningParams {
+            stapm_limit_mw: Some(45_000),
+            fast_limit_mw: Some(65_000),
+            slow_limit_mw: Some(54_000),
+            tctl_temp_c: Some(95),
+            stapm_time_s: Some(275),
+            slow_time_s: Some(5),
+            ..Default::default()
+        })
+    }
+}
+
+impl MockHardwareBackend {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn hardware_info() -> HardwareInfo {
+        HardwareInfo {
+            vendor: "AuthenticAMD".into(),
+            brand_name: "AMD Ryzen 5 6600H with Radeon Graphics".into(),
+            family: RyzenFamily::Rembrandt,
+            raw_family: 0x19,
+            raw_model: 68,
+            stepping: 1,
+            logical_cores: 12,
+            physical_cores: 6,
+            is_amd: true,
+            bios_if_ver: Some(7),
+            has_dgpu: true,
+            gpus: vec![
+                GpuAdapterInfo {
+                    name: "AMD Radeon 660M".into(),
+                    vendor: GpuVendor::Amd,
+                    is_discrete: false,
+                    driver_version: None,
+                },
+                GpuAdapterInfo {
+                    name: "NVIDIA GeForce RTX 3050 Laptop GPU".into(),
+                    vendor: GpuVendor::Nvidia,
+                    is_discrete: true,
+                    driver_version: None,
+                },
+            ],
+        }
+    }
+
+    pub fn with_oem_limits(oem: TuningParams) -> Self {
+        let mut backend = Self {
+            current: oem.clone(),
+            oem,
+            commands: Vec::new(),
+            reject_coall: false,
+            simulate_firmware_clamp_mw: None,
+            #[cfg(test)]
+            next_write_error: None,
+            telemetry: TelemetrySnapshot {
+                source: TelemetrySource::Mock,
+                ac_online: true,
+                battery_percent: Some(90),
+                tctl_temp_c: Some(42.),
+                ..Default::default()
+            },
+        };
+        backend.set_simulated_load(12., 5., 42.);
+        backend.update();
+        backend
+    }
+
+    pub fn applied_commands(&self) -> &[TuningParamCommand] {
+        &self.commands
+    }
+    pub fn simulate_sleep_reset(&mut self) {
+        self.current = self.oem.clone();
+        self.update();
+    }
+    pub fn set_simulated_load(&mut self, cpu_pct: f32, dgpu_pct: f32, dgpu_temp_c: f32) {
+        self.telemetry.cpu_util_percent = cpu_pct.clamp(0., 100.);
+        self.telemetry.dgpu_util_percent = Some(dgpu_pct.clamp(0., 100.));
+        self.telemetry.dgpu_temp_c = Some(dgpu_temp_c.clamp(0., 120.));
+    }
+
+    fn update(&mut self) {
+        let t = &mut self.telemetry;
+        let watts = |v: u32| v as f32 / 1000.;
+        t.stapm_limit_w = self.current.stapm_limit_mw.map(watts);
+        t.slow_limit_w = self.current.slow_limit_mw.map(watts);
+        t.fast_limit_w = self.current.fast_limit_mw.map(watts);
+        let load = t.cpu_util_percent / 100.;
+        let sustained = t.stapm_limit_w.unwrap_or(45.);
+        let demand = 3. + 55. * load;
+        let power = demand
+            .min(sustained)
+            .min(t.slow_limit_w.unwrap_or(54.))
+            .min(t.fast_limit_w.unwrap_or(65.));
+        let target = 33. + power * 1.15 + t.dgpu_util_percent.unwrap_or_default() * 0.08;
+        let temp = t.tctl_temp_c.unwrap_or(42.);
+        t.tctl_temp_c = Some(
+            (temp + (target - temp) * 0.35).min(self.current.tctl_temp_c.unwrap_or(95) as f32),
+        );
+        t.socket_power_w = Some(power);
+        t.stapm_value_w = Some(power);
+        t.fast_value_w = Some(power);
+        t.slow_value_w = Some(power);
+        t.soc_power_w = Some(1.5 + load * 3.);
+        let clock = 700. + 3500. * load * (power / demand).sqrt();
+        t.core_avg_clk_mhz = Some(clock);
+        t.core_max_clk_mhz = Some((clock + 700.).min(4500.));
+        t.igpu_clk_mhz = Some(
+            self.current
+                .igpu_clock_mhz
+                .map_or(400. + load * 550., |v| v as f32),
+        );
+        t.igpu_temp_c = t.tctl_temp_c.map(|c| c - 5.);
+    }
+}
+
+impl HardwareBackend for MockHardwareBackend {
+    fn kind(&self) -> BackendKind {
+        BackendKind::Mock
+    }
+    fn status(&self) -> BackendStatus {
+        BackendStatus {
+            kind: self.kind(),
+            available: true,
+            pm_table_ready: true,
+            table_version: Some(0x00400005),
+            ..Default::default()
+        }
+    }
+    fn family(&self) -> RyzenFamily {
+        RyzenFamily::Rembrandt
+    }
+    fn bios_if_ver(&self) -> Option<i32> {
+        Some(7)
+    }
+    fn refresh_table(&mut self) -> Result<(), BackendError> {
+        self.update();
+        Ok(())
+    }
+    fn read_pm_telemetry(&self) -> Result<BackendTelemetryReadout, BackendError> {
+        Ok(BackendTelemetryReadout {
+            telemetry: self.telemetry.clone(),
+            limits: self.current.clone(),
+        })
+    }
+    fn apply_param(&mut self, cmd: TuningParamCommand) -> Result<(), BackendError> {
+        use TuningParamCommand::*;
+        #[cfg(test)]
+        if let Some(error) = self.next_write_error.take() {
+            return Err(error);
+        }
+        let cap = |v: u32| Some(v.min(self.simulate_firmware_clamp_mw.unwrap_or(u32::MAX)));
+        match cmd {
+            StapmLimitMw(v) => self.current.stapm_limit_mw = cap(v),
+            SlowLimitMw(v) => self.current.slow_limit_mw = cap(v),
+            FastLimitMw(v) => self.current.fast_limit_mw = cap(v),
+            TctlTempC(v) => self.current.tctl_temp_c = Some(v),
+            StapmTimeS(v) => self.current.stapm_time_s = Some(v),
+            SlowTimeS(v) => self.current.slow_time_s = Some(v),
+            GfxClkMhz(v) => self.current.igpu_clock_mhz = Some(v),
+            CoAllCoreEncoded(v) => {
+                if self.reject_coall || !(v == 0 || (0xfffe2..=0xfffff).contains(&v)) {
+                    return Err(BackendError::SmuRejected);
+                }
+                self.current.co_all_core = Some(if v == 0 { 0 } else { v as i32 - 0x100000 });
+            }
+            PowerSaving => self.current.cpu_boost_hint = Some(CpuPowerHint::PowerSaving),
+            MaxPerformance => self.current.cpu_boost_hint = Some(CpuPowerHint::MaxPerformance),
+        }
+        self.commands.push(cmd);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn mock_selection_precedes_discovery() {
+        let backend = create_backend(true, &HardwareInfo::default(), &SecurityStatus::default());
+        assert_eq!(backend.kind(), BackendKind::Mock);
+        assert_eq!(backend.family(), RyzenFamily::Rembrandt);
+        assert_eq!(
+            backend.read_current_limits().unwrap().fast_limit_mw,
+            Some(65000)
+        );
+    }
+    #[test]
+    fn simulated_heat_and_power_follow_load() {
+        let mut b = MockHardwareBackend::default();
+        let idle = b.read_pm_telemetry().unwrap().telemetry;
+        b.set_simulated_load(100., 85., 70.);
+        b.refresh_table().unwrap();
+        let hot = b.read_pm_telemetry().unwrap().telemetry;
+        assert!(hot.tctl_temp_c > idle.tctl_temp_c);
+        assert_eq!(hot.socket_power_w, Some(45.));
+        assert_eq!(hot.dgpu_temp_c, Some(70.));
+        assert!(b.applied_commands().is_empty());
+    }
+}
