@@ -1,0 +1,15 @@
+# Build outputs
+/target/
+/dist/
+**/*.rs.bk
+*.pdb
+
+# Local config & runtime logs
+ryzentunerz.toml
+*.log
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
