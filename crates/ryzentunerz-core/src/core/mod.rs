@@ -1654,12 +1654,16 @@ impl CoreApp {
                 boost_mode,
                 min_state,
                 max_state,
-                max_freq_mhz: _,
-                min_parked_cores_pct: _,
-            } => match self
-                .power
-                .set_processor_settings(ac, boost_mode, min_state, max_state)
-            {
+                max_freq_mhz,
+                min_parked_cores_pct,
+            } => match self.power.set_processor_settings(
+                ac,
+                boost_mode,
+                min_state,
+                max_state,
+                max_freq_mhz,
+                min_parked_cores_pct,
+            ) {
                 Ok(()) => {
                     self.refresh_power_state();
                     (IpcResponse::Status(Box::new(self.status_snapshot())), false)

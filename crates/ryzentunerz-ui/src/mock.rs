@@ -160,12 +160,29 @@ impl MockUiBackend {
         if let Some(mode) = w.power_mode {
             p.active_power_mode = mode;
         }
-        p.ac_boost_mode = w.boost_mode.or(p.ac_boost_mode);
-        p.ac_min_state = w.min_processor_state.or(p.ac_min_state);
-        p.ac_max_state = w.max_processor_state.or(p.ac_max_state);
+        let has_dc_fields = w.dc_boost_mode.is_some()
+            || w.dc_min_processor_state.is_some()
+            || w.dc_max_processor_state.is_some()
+            || w.dc_max_freq_mhz.is_some()
+            || w.dc_min_parked_cores_pct.is_some();
+        if has_dc_fields || p.ac_online {
+            p.ac_boost_mode = w.boost_mode.or(p.ac_boost_mode);
+            p.ac_min_state = w.min_processor_state.or(p.ac_min_state);
+            p.ac_max_state = w.max_processor_state.or(p.ac_max_state);
+            p.ac_max_freq_mhz = w.max_freq_mhz.or(p.ac_max_freq_mhz);
+            p.ac_min_parked_cores_pct = w.min_parked_cores_pct.or(p.ac_min_parked_cores_pct);
+        } else {
+            p.dc_boost_mode = w.boost_mode.or(p.dc_boost_mode);
+            p.dc_min_state = w.min_processor_state.or(p.dc_min_state);
+            p.dc_max_state = w.max_processor_state.or(p.dc_max_state);
+            p.dc_max_freq_mhz = w.max_freq_mhz.or(p.dc_max_freq_mhz);
+            p.dc_min_parked_cores_pct = w.min_parked_cores_pct.or(p.dc_min_parked_cores_pct);
+        }
         p.dc_boost_mode = w.dc_boost_mode.or(p.dc_boost_mode);
         p.dc_min_state = w.dc_min_processor_state.or(p.dc_min_state);
         p.dc_max_state = w.dc_max_processor_state.or(p.dc_max_state);
+        p.dc_max_freq_mhz = w.dc_max_freq_mhz.or(p.dc_max_freq_mhz);
+        p.dc_min_parked_cores_pct = w.dc_min_parked_cores_pct.or(p.dc_min_parked_cores_pct);
         let mut entries = Vec::new();
         for (name, value, unit) in tuning_values(&t) {
             if let Some(value) = value {
@@ -312,26 +329,32 @@ impl MockUiBackend {
                 boost_mode,
                 min_state,
                 max_state,
-                max_freq_mhz: _,
-                min_parked_cores_pct: _,
+                max_freq_mhz,
+                min_parked_cores_pct,
             } => {
                 let p = &mut s.power;
-                let (boost, min, max) = if ac {
+                let (boost, min, max, freq, parking) = if ac {
                     (
                         &mut p.ac_boost_mode,
                         &mut p.ac_min_state,
                         &mut p.ac_max_state,
+                        &mut p.ac_max_freq_mhz,
+                        &mut p.ac_min_parked_cores_pct,
                     )
                 } else {
                     (
                         &mut p.dc_boost_mode,
                         &mut p.dc_min_state,
                         &mut p.dc_max_state,
+                        &mut p.dc_max_freq_mhz,
+                        &mut p.dc_min_parked_cores_pct,
                     )
                 };
                 *boost = boost_mode.or(*boost);
                 *min = min_state.or(*min);
                 *max = max_state.or(*max);
+                *freq = max_freq_mhz.or(*freq);
+                *parking = min_parked_cores_pct.or(*parking);
                 "Processor settings applied"
             }
             SetAdaptiveConfig { config } => {

@@ -92,6 +92,84 @@ fn state(ui: &mut Ui, name: &str, help: &str, value: &mut Option<u8>, default: u
 
 fn valid_states(w: &WindowsPowerConfig) -> bool {
     w.min_processor_state.unwrap_or(0) <= w.max_processor_state.unwrap_or(100)
+        && w.max_processor_state.unwrap_or(100) <= 100
+}
+
+fn valid_max_freq(max_freq_mhz: Option<u32>) -> bool {
+    max_freq_mhz
+        .is_none_or(|mhz| mhz == 0 || (MIN_CPU_MAX_FREQ_MHZ..=MAX_CPU_MAX_FREQ_MHZ).contains(&mhz))
+}
+
+fn valid_min_unparked(min_parked_cores_pct: Option<u8>) -> bool {
+    min_parked_cores_pct
+        .is_none_or(|pct| (MIN_CORE_PARKING_PCT..=MAX_CORE_PARKING_PCT).contains(&pct))
+}
+
+fn valid_windows_config(w: &WindowsPowerConfig) -> bool {
+    valid_states(w)
+        && w.dc_min_processor_state.unwrap_or(0) <= w.dc_max_processor_state.unwrap_or(100)
+        && w.dc_max_processor_state.unwrap_or(100) <= 100
+        && valid_max_freq(w.max_freq_mhz)
+        && valid_max_freq(w.dc_max_freq_mhz)
+        && valid_min_unparked(w.min_parked_cores_pct)
+        && valid_min_unparked(w.dc_min_parked_cores_pct)
+}
+
+fn windows_limits(
+    ui: &mut Ui,
+    max_freq_mhz: &mut Option<u32>,
+    min_parked_cores_pct: &mut Option<u8>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
+            let mut enabled = max_freq_mhz.is_some();
+            if checkbox_with_tip(
+                ui,
+                &mut enabled,
+                "Max CPU frequency (MHz)",
+                "PROCFREQMAX caps peak CPU boost. A lower cap can free up shared APU power for the iGPU. Use 0 for unlimited.",
+                true,
+            )
+            .changed()
+            {
+                *max_freq_mhz = enabled.then_some(0);
+            }
+            if let Some(mhz) = max_freq_mhz {
+                ui.add(DragValue::new(mhz).range(0..=MAX_CPU_MAX_FREQ_MHZ).clamp_existing_to_range(false));
+            }
+        });
+        ui.horizontal(|ui| {
+            let mut enabled = min_parked_cores_pct.is_some();
+            if checkbox_with_tip(
+                ui,
+                &mut enabled,
+                "Min unparked cores (%)",
+                "CPMINCORES sets the minimum percentage of unparked cores. At 100%, all cores stay unparked and core parking is disabled.",
+                true,
+            )
+            .changed()
+            {
+                *min_parked_cores_pct = enabled.then_some(MIN_CORE_PARKING_PCT);
+            }
+            if let Some(pct) = min_parked_cores_pct {
+                ui.add(DragValue::new(pct).range(MIN_CORE_PARKING_PCT..=MAX_CORE_PARKING_PCT).clamp_existing_to_range(false));
+            }
+        });
+    });
+    if !valid_max_freq(*max_freq_mhz) {
+        ui.colored_label(
+            colors(ui).warning,
+            format!(
+                "Enter 0 for unlimited or {MIN_CPU_MAX_FREQ_MHZ} to {MAX_CPU_MAX_FREQ_MHZ} MHz."
+            ),
+        );
+    }
+    if !valid_min_unparked(*min_parked_cores_pct) {
+        ui.colored_label(
+            colors(ui).warning,
+            format!("Enter {MIN_CORE_PARKING_PCT} to {MAX_CORE_PARKING_PCT}% for unparked cores."),
+        );
+    }
 }
 
 fn windows_fields(ui: &mut Ui, w: &mut WindowsPowerConfig, c: &Capabilities) {
@@ -122,8 +200,14 @@ fn windows_fields(ui: &mut Ui, w: &mut WindowsPowerConfig, c: &Capabilities) {
         );
     });
     if !valid_states(w) {
-        ui.colored_label(colors(ui).warning, "Minimum must not exceed maximum.");
+        ui.colored_label(
+            colors(ui).warning,
+            "Enter speeds from 0 to 100%, with minimum at or below maximum.",
+        );
     }
+    ui.add_enabled_ui(c.windows_power_plan, |ui| {
+        windows_limits(ui, &mut w.max_freq_mhz, &mut w.min_parked_cores_pct);
+    });
 }
 
 impl Workspace {
@@ -435,7 +519,20 @@ impl Workspace {
                                 });
                             });
                         });
+                        label_with_tip(
+                            ui,
+                            "Plugged in (AC)",
+                            "When all battery settings are left unchanged, these settings apply to the current power source.",
+                        );
                         windows_fields(ui, w, c);
+                        ui.strong("Battery (DC)");
+                        ui.add_enabled_ui(c.windows_power_plan, |ui| {
+                            windows_limits(
+                                ui,
+                                &mut w.dc_max_freq_mhz,
+                                &mut w.dc_min_parked_cores_pct,
+                            );
+                        });
                     });
                 }
                 if !valid_power_hierarchy(&profile.tuning) {
@@ -451,7 +548,7 @@ impl Workspace {
                                 .add_enabled_ui(
                                     !profile.name.trim().is_empty()
                                         && valid_power_hierarchy(&profile.tuning)
-                                        && valid_states(&profile.windows_power),
+                                        && valid_windows_config(&profile.windows_power),
                                     |ui| primary(ui, "Save profile"),
                                 )
                                 .inner
@@ -464,7 +561,7 @@ impl Workspace {
                             .add_enabled(
                                 active
                                     && can_apply(&profile.tuning, s)
-                                    && valid_states(&profile.windows_power),
+                                    && valid_windows_config(&profile.windows_power),
                                 egui::Button::new("Apply once"),
                             )
                             .clicked()
@@ -559,18 +656,28 @@ impl Workspace {
                     "Power Mode is unavailable on High Performance or Power Saver plans. Switch to Balanced or a Balanced-based plan (such as Laptop).",
                 );
             }
-            for (i, (label, boost_mode, min_processor_state, max_processor_state)) in [
+            for (i, (label, current)) in [
                 (
                     "AC   /   Plugged in",
-                    p.ac_boost_mode,
-                    p.ac_min_state,
-                    p.ac_max_state,
+                    WindowsPowerConfig {
+                        boost_mode: p.ac_boost_mode,
+                        min_processor_state: p.ac_min_state,
+                        max_processor_state: p.ac_max_state,
+                        max_freq_mhz: p.ac_max_freq_mhz,
+                        min_parked_cores_pct: p.ac_min_parked_cores_pct,
+                        ..Default::default()
+                    },
                 ),
                 (
                     "DC   /   Battery",
-                    p.dc_boost_mode,
-                    p.dc_min_state,
-                    p.dc_max_state,
+                    WindowsPowerConfig {
+                        boost_mode: p.dc_boost_mode,
+                        min_processor_state: p.dc_min_state,
+                        max_processor_state: p.dc_max_state,
+                        max_freq_mhz: p.dc_max_freq_mhz,
+                        min_parked_cores_pct: p.dc_min_parked_cores_pct,
+                        ..Default::default()
+                    },
                 ),
             ]
             .into_iter()
@@ -578,22 +685,18 @@ impl Workspace {
             {
                 ui.separator();
                 ui.strong(format!("{label}    •    CPU boost & speed limits"));
-                let current = WindowsPowerConfig {
-                    boost_mode,
-                    min_processor_state,
-                    max_processor_state,
-                    ..Default::default()
-                };
                 let mut draft = self.processor[i].clone().unwrap_or_else(|| current.clone());
                 ui.push_id(label, |ui| {
                     ui.add_enabled_ui(c.cpu_boost_mode || c.windows_power_plan, |ui| {
                         windows_fields(ui, &mut draft, c)
                     });
                     let changed = draft != current;
-                    let valid = valid_states(&draft)
+                    let valid = valid_windows_config(&draft)
                         && (draft.boost_mode.is_some()
                             || draft.min_processor_state.is_some()
-                            || draft.max_processor_state.is_some());
+                            || draft.max_processor_state.is_some()
+                            || draft.max_freq_mhz.is_some()
+                            || draft.min_parked_cores_pct.is_some());
                     ui.horizontal(|ui| {
                         if ui
                             .add_enabled(
@@ -607,8 +710,8 @@ impl Workspace {
                                 boost_mode: draft.boost_mode,
                                 min_state: draft.min_processor_state,
                                 max_state: draft.max_processor_state,
-                                max_freq_mhz: None,
-                                min_parked_cores_pct: None,
+                                max_freq_mhz: draft.max_freq_mhz,
+                                min_parked_cores_pct: draft.min_parked_cores_pct,
                             });
                         }
                         if ui
@@ -622,5 +725,30 @@ impl Workspace {
                 self.processor[i] = (draft != current).then_some(draft);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_windows_processor_limits_for_each_power_source() {
+        let mut config = WindowsPowerConfig {
+            max_freq_mhz: Some(0),
+            dc_max_freq_mhz: Some(MAX_CPU_MAX_FREQ_MHZ),
+            min_parked_cores_pct: Some(MIN_CORE_PARKING_PCT),
+            dc_min_parked_cores_pct: Some(MAX_CORE_PARKING_PCT),
+            ..Default::default()
+        };
+        assert!(valid_windows_config(&config));
+        config.max_freq_mhz = Some(MIN_CPU_MAX_FREQ_MHZ - 1);
+        assert!(!valid_windows_config(&config));
+        config.max_freq_mhz = Some(MIN_CPU_MAX_FREQ_MHZ);
+        config.dc_max_freq_mhz = Some(MAX_CPU_MAX_FREQ_MHZ + 1);
+        assert!(!valid_windows_config(&config));
+        config.dc_max_freq_mhz = None;
+        config.dc_min_parked_cores_pct = Some(MAX_CORE_PARKING_PCT + 1);
+        assert!(!valid_windows_config(&config));
     }
 }

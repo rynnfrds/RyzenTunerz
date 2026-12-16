@@ -70,11 +70,17 @@ impl PowerProvider for SharedMockPower {
         boost_mode: Option<ryzentunerz_common::ProcessorBoostMode>,
         min_state: Option<u8>,
         max_state: Option<u8>,
+        max_freq_mhz: Option<u32>,
+        min_parked_cores_pct: Option<u8>,
     ) -> Result<(), PowerError> {
-        self.0
-            .lock()
-            .unwrap()
-            .set_processor_settings(ac, boost_mode, min_state, max_state)
+        self.0.lock().unwrap().set_processor_settings(
+            ac,
+            boost_mode,
+            min_state,
+            max_state,
+            max_freq_mhz,
+            min_parked_cores_pct,
+        )
     }
 }
 
@@ -601,32 +607,51 @@ fn integration_oem_restore_preserves_separate_ac_and_dc_settings() {
             Some(ProcessorBoostMode::Aggressive),
             Some(10),
             Some(100),
+            Some(0),
+            Some(35),
         )
         .unwrap();
     pw_inner
-        .set_processor_settings(false, Some(ProcessorBoostMode::Disabled), Some(5), Some(75))
+        .set_processor_settings(
+            false,
+            Some(ProcessorBoostMode::Disabled),
+            Some(5),
+            Some(75),
+            Some(2400),
+            Some(15),
+        )
         .unwrap();
     let pw = Arc::new(Mutex::new(pw_inner));
     let mut app = make_test_app(dir.config_file(), Arc::clone(&hw), Arc::clone(&pw));
 
     // Modify both AC and DC away from OEM while unplugged (DC)
-    app.handle_ipc_request(IpcRequest::SetProcessorPowerSettings {
+    pw.lock().unwrap().set_ac_online(false);
+    let (resp, _) = app.handle_ipc_request(IpcRequest::SetProcessorPowerSettings {
         ac: true,
         boost_mode: Some(ProcessorBoostMode::Disabled),
         min_state: Some(50),
         max_state: Some(80),
-        max_freq_mhz: None,
-        min_parked_cores_pct: None,
+        max_freq_mhz: Some(4200),
+        min_parked_cores_pct: Some(100),
     });
-    app.handle_ipc_request(IpcRequest::SetProcessorPowerSettings {
+    let IpcResponse::Status(status) = resp else {
+        panic!("Expected updated AC processor settings");
+    };
+    assert_eq!(status.power.ac_max_freq_mhz, Some(4200));
+    assert_eq!(status.power.ac_min_parked_cores_pct, Some(100));
+    let (resp, _) = app.handle_ipc_request(IpcRequest::SetProcessorPowerSettings {
         ac: false,
         boost_mode: Some(ProcessorBoostMode::Aggressive),
         min_state: Some(25),
         max_state: Some(100),
-        max_freq_mhz: None,
+        max_freq_mhz: Some(3200),
         min_parked_cores_pct: None,
     });
-    pw.lock().unwrap().set_ac_online(false);
+    let IpcResponse::Status(status) = resp else {
+        panic!("Expected updated DC processor settings");
+    };
+    assert_eq!(status.power.dc_max_freq_mhz, Some(3200));
+    assert_eq!(status.power.dc_min_parked_cores_pct, Some(15));
 
     let (resp, _) = app.handle_ipc_request(IpcRequest::RestoreOemSettings);
     assert!(matches!(resp, IpcResponse::Status(_)));
@@ -634,9 +659,13 @@ fn integration_oem_restore_preserves_separate_ac_and_dc_settings() {
     assert_eq!(state.ac_boost_mode, Some(ProcessorBoostMode::Aggressive));
     assert_eq!(state.ac_min_state, Some(10));
     assert_eq!(state.ac_max_state, Some(100));
+    assert_eq!(state.ac_max_freq_mhz, Some(0));
+    assert_eq!(state.ac_min_parked_cores_pct, Some(35));
     assert_eq!(state.dc_boost_mode, Some(ProcessorBoostMode::Disabled));
     assert_eq!(state.dc_min_state, Some(5));
     assert_eq!(state.dc_max_state, Some(75));
+    assert_eq!(state.dc_max_freq_mhz, Some(2400));
+    assert_eq!(state.dc_min_parked_cores_pct, Some(15));
 }
 
 #[test]

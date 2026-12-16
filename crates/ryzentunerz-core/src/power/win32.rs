@@ -23,6 +23,8 @@ const PROCESSOR: GUID = GUID::from_u128(0x54533251_82be_4824_96c1_47b60b740d00);
 const BOOST: GUID = GUID::from_u128(0xbe337238_0d82_4146_a960_4f3749d470c7);
 const MIN: GUID = GUID::from_u128(0x893dee8e_2bef_41e0_89c6_b55d0929964c);
 const MAX: GUID = GUID::from_u128(0xbc5038f7_23e0_4960_96da_33abaf5935ec);
+const PROCFREQMAX: GUID = GUID::from_u128(0x75b0ae3f_bce0_45a7_8c89_c9611c25e100);
+const CPMINCORES: GUID = GUID::from_u128(0x0cc5b647_c1df_4637_891a_dec35c318583);
 
 fn guid_text(g: &GUID) -> String {
     let tail = u64::from_be_bytes(g.data4);
@@ -278,7 +280,10 @@ impl PowerProvider for Win32PowerProvider {
             ac_max_state: percentage(&plan, true, &MAX),
             dc_min_state: percentage(&plan, false, &MIN),
             dc_max_state: percentage(&plan, false, &MAX),
-            ..Default::default()
+            ac_max_freq_mhz: read_index(&plan, true, &PROCFREQMAX),
+            dc_max_freq_mhz: read_index(&plan, false, &PROCFREQMAX),
+            ac_min_parked_cores_pct: percentage(&plan, true, &CPMINCORES),
+            dc_min_parked_cores_pct: percentage(&plan, false, &CPMINCORES),
         })
     }
 
@@ -307,10 +312,20 @@ impl PowerProvider for Win32PowerProvider {
         boost: Option<ProcessorBoostMode>,
         min: Option<u8>,
         max: Option<u8>,
+        max_freq_mhz: Option<u32>,
+        min_parked_cores_pct: Option<u8>,
     ) -> Result<(), PowerError> {
-        if boost.is_none() && min.is_none() && max.is_none() {
+        let settings = [
+            (&BOOST, boost.map(ProcessorBoostMode::to_index)),
+            (&MIN, min.map(u32::from)),
+            (&MAX, max.map(u32::from)),
+            (&PROCFREQMAX, max_freq_mhz),
+            (&CPMINCORES, min_parked_cores_pct.map(u32::from)),
+        ];
+        if settings.iter().all(|(_, value)| value.is_none()) {
             return Ok(());
         }
+        validate_processor_limits(max_freq_mhz, min_parked_cores_pct)?;
         let plan = active_plan()?;
         validate(
             min.or_else(|| percentage(&plan, ac, &MIN)),
@@ -321,11 +336,7 @@ impl PowerProvider for Win32PowerProvider {
         } else {
             PowerWriteDCValueIndex
         };
-        for (setting, value) in [
-            (&BOOST, boost.map(ProcessorBoostMode::to_index)),
-            (&MIN, min.map(u32::from)),
-            (&MAX, max.map(u32::from)),
-        ] {
+        for (setting, value) in settings {
             if let Some(index) = value {
                 let result = unsafe { write(null_mut(), &plan, &PROCESSOR, setting, index) };
                 check(
@@ -371,6 +382,14 @@ mod tests {
         assert_eq!(
             guid_text(&PERSONALITY),
             "245d8541-3943-4422-b025-13a784f679b7"
+        );
+        assert_eq!(
+            guid_text(&PROCFREQMAX),
+            "75b0ae3f-bce0-45a7-8c89-c9611c25e100"
+        );
+        assert_eq!(
+            guid_text(&CPMINCORES),
+            "0cc5b647-c1df-4637-891a-dec35c318583"
         );
     }
 
