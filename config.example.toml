@@ -1,0 +1,74 @@
+# RyzenTunerz Example Configuration (TOML)
+# Copy this file to `ryzentunerz.toml` next to `ryzentunerz.exe` for portable mode,
+# or `%APPDATA%\RyzenTunerz\config.toml` for standard per-user mode.
+#
+# SAFETY NOTE:
+# - Built-in profiles (OEM Default, Eco, Balanced, Performance, Gaming) are
+#   computed dynamically relative to your hardware's captured OEM baseline.
+# - Curve Optimizer and iGPU clock tuning remain disabled unless explicitly
+#   accepted under [consent].
+
+schema_version = 1
+theme = "dark"                   # "dark" or "light"
+start_with_windows = false
+reapply_on_resume = true
+apply_profile_on_startup = false
+active_profile_id = "oem_default"
+
+# Optional custom backend binary paths (leave omitted for auto-discovery beside exe)
+# ryzenadj_dll_path = "C:\\Path\\To\\libryzenadj.dll"
+# ryzenadj_cli_path = "C:\\Path\\To\\ryzenadj.exe"
+
+[consent]
+curve_optimizer_accepted = false
+igpu_clock_accepted = false
+
+[adaptive]
+enabled = false                  # Disabled by default; stops telemetry timer when false
+base_interval_ms = 2500
+idle_interval_ms = 6000
+cooldown_ms = 10000
+temp_high_c = 82.0
+temp_recover_c = 74.0
+cpu_high_percent = 70.0
+cpu_low_percent = 20.0
+dgpu_headroom_enabled = true
+dgpu_temp_threshold_c = 78.0
+dgpu_util_threshold_percent = 65.0
+dgpu_cpu_cap_ratio = 0.78
+battery_eco_bias = true
+step_mw = 2500
+min_stapm_mw = 15000
+max_stapm_mw = 54000
+
+# Example Custom Profile (uncomment to customize)
+# [[profiles]]
+# id = "quiet_coding"
+# name = "Quiet Coding"
+# kind = "custom"
+# description = "Low fan noise profile for compilation and editor workloads."
+# is_builtin = false
+#
+# [profiles.tuning]
+# stapm_limit_mw = 28000
+# slow_limit_mw = 32000
+# fast_limit_mw = 38000
+# tctl_temp_c = 80
+# stapm_time_s = 275
+# slow_time_s = 5
+#
+# [profiles.windows_power]
+# power_mode = "balanced"
+# boost_mode = "efficient_aggressive"
+# min_processor_state = 5
+# max_processor_state = 100
+
+# Example Per-Application Rule (disabled by default)
+[[app_rules]]
+id = "sample_game_rule"
+name = "Sample Game Profile"
+exe_pattern = "example-game.exe"
+match_full_path = false
+profile_id = "gaming"
+priority = 10
+enabled = false
