@@ -55,20 +55,42 @@ pub trait PowerProvider: Send + Sync {
             }
             self.set_power_plan(guid)?;
         }
-        if cfg.boost_mode.is_some()
+        let has_dc_fields = cfg.dc_boost_mode.is_some()
+            || cfg.dc_min_processor_state.is_some()
+            || cfg.dc_max_processor_state.is_some();
+        let has_ac_fields = cfg.boost_mode.is_some()
             || cfg.min_processor_state.is_some()
-            || cfg.max_processor_state.is_some()
-        {
+            || cfg.max_processor_state.is_some();
+
+        if has_ac_fields || has_dc_fields {
+            validate(cfg.dc_min_processor_state, cfg.dc_max_processor_state)?;
             // Avoid writing indices if the requested overlay cannot be applied.
             if cfg.power_mode.is_some() && !self.read_state()?.overlay_supported_on_active_plan {
                 return Err(PowerError::OverlayUnsupported);
             }
-            self.set_processor_settings(
-                ac_online,
-                cfg.boost_mode,
-                cfg.min_processor_state,
-                cfg.max_processor_state,
-            )?;
+            if has_dc_fields {
+                if has_ac_fields {
+                    self.set_processor_settings(
+                        true,
+                        cfg.boost_mode,
+                        cfg.min_processor_state,
+                        cfg.max_processor_state,
+                    )?;
+                }
+                self.set_processor_settings(
+                    false,
+                    cfg.dc_boost_mode,
+                    cfg.dc_min_processor_state,
+                    cfg.dc_max_processor_state,
+                )?;
+            } else {
+                self.set_processor_settings(
+                    ac_online,
+                    cfg.boost_mode,
+                    cfg.min_processor_state,
+                    cfg.max_processor_state,
+                )?;
+            }
         }
         // Reactivating a plan after writing indices can reset its overlay.
         if let Some(mode) = cfg.power_mode {

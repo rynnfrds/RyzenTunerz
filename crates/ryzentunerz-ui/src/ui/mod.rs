@@ -18,11 +18,20 @@ use std::collections::VecDeque;
 use theme::*;
 
 pub fn run() -> eframe::Result<()> {
-    let mode = if std::env::args_os().any(|arg| arg == "--mock") {
-        Connect::Mock
-    } else {
-        Connect::Live
-    };
+    let mut mode = Connect::Live;
+    let mut endpoint = PIPE_NAME.to_owned();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--mock" => mode = Connect::Mock,
+            "--pipe" => {
+                if let Some(pipe) = args.next() {
+                    endpoint = pipe;
+                }
+            }
+            _ => {}
+        }
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("RyzenTunerz")
@@ -33,7 +42,7 @@ pub fn run() -> eframe::Result<()> {
     eframe::run_native(
         "RyzenTunerz",
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, mode)))),
+        Box::new(move |cc| Ok(Box::new(App::new(&cc.egui_ctx, mode, endpoint)))),
     )
 }
 
@@ -248,6 +257,7 @@ fn profile_name<'a>(s: &'a CoreStatusSnapshot, id: &'a str) -> &'a str {
 
 struct App {
     client: Client,
+    endpoint: String,
     screen: Workspace,
     snapshot: Option<Box<CoreStatusSnapshot>>,
     error: Option<String>,
@@ -256,10 +266,11 @@ struct App {
 }
 
 impl App {
-    fn new(ctx: &egui::Context, mode: Connect) -> Self {
+    fn new(ctx: &egui::Context, mode: Connect, endpoint: String) -> Self {
         apply_theme(ctx, ThemeMode::Dark);
         Self {
-            client: Client::connect(ctx.clone(), mode),
+            client: Client::connect_to(ctx.clone(), mode, endpoint.clone()),
+            endpoint,
             screen: Workspace::default(),
             snapshot: None,
             error: None,
@@ -359,7 +370,8 @@ impl App {
                                 .add_sized([200.0, 32.0], egui::Button::new(text))
                                 .clicked()
                             {
-                                *self = Self::new(ui.ctx(), mode);
+                                let next_endpoint = self.endpoint.clone();
+                                *self = Self::new(ui.ctx(), mode, next_endpoint);
                             }
                         }
                     } else {

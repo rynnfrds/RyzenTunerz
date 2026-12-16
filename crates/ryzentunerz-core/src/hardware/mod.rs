@@ -204,16 +204,77 @@ pub fn effective_capabilities(family: RyzenFamily, backend_available: bool) -> C
     }
 }
 
-fn locate(configured: Option<&str>, dir: Option<&Path>, name: &str) -> Option<String> {
-    configured
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .map(|p| if p.is_dir() { p.join(name) } else { p })
-        .into_iter()
-        .chain(
-            dir.into_iter()
-                .flat_map(|d| [d.join(name), d.join("libs").join(name)]),
-        )
+/// Validates a user-configured backend binary path (`libryzenadj.dll` or `ryzenadj.exe`).
+/// Rejects UNC/network paths, mismatched filenames, and non-trusted locations when elevated.
+pub fn validate_backend_binary_path(
+    raw: &str,
+    expected_filename: &str,
+    elevated: bool,
+    exe_dir: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{expected_filename} path cannot be empty."));
+    }
+    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return Err(format!("Network/UNC paths are not allowed for {expected_filename}."));
+    }
+    let path = PathBuf::from(trimmed);
+    let candidate = if path.is_dir() {
+        path.join(expected_filename)
+    } else {
+        path
+    };
+    let file_name = candidate
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("Invalid path for {expected_filename}."))?;
+    if !file_name.eq_ignore_ascii_case(expected_filename) {
+        return Err(format!(
+            "Configured file must be named '{expected_filename}', got '{file_name}'."
+        ));
+    }
+    let canonical = candidate
+        .canonicalize()
+        .map_err(|_| format!("{expected_filename} was not found at '{}'.", candidate.display()))?;
+    let canonical_str = canonical.to_string_lossy();
+    if canonical_str.starts_with(r"\\?\UNC\") {
+        return Err(format!("Network/UNC paths are not allowed for {expected_filename}."));
+    }
+    if !canonical.is_file() {
+        return Err(format!("{} is not a regular file.", canonical.display()));
+    }
+    if elevated {
+        let Some(base) = exe_dir.and_then(|d| d.canonicalize().ok()) else {
+            return Err("Cannot verify trusted application directory while elevated.".into());
+        };
+        let libs = base.join("libs");
+        let trusted = canonical.starts_with(&base) || canonical.starts_with(&libs);
+        if !trusted {
+            return Err(format!(
+                "While running elevated, {expected_filename} must reside in '{}' or its 'libs' subfolder.",
+                base.display()
+            ));
+        }
+    }
+    Ok(canonical)
+}
+
+fn locate(
+    configured: Option<&str>,
+    dir: Option<&Path>,
+    name: &str,
+    elevated: bool,
+    warnings: &mut Vec<String>,
+) -> Option<String> {
+    if let Some(raw) = configured.filter(|s| !s.trim().is_empty()) {
+        match validate_backend_binary_path(raw, name, elevated, dir) {
+            Ok(p) => return Some(p.to_string_lossy().into_owned()),
+            Err(err) => warnings.push(err),
+        }
+    }
+    dir.into_iter()
+        .flat_map(|d| [d.join(name), d.join("libs").join(name)])
         .find(|p| p.is_file())
         .and_then(|p| p.canonicalize().ok())
         .map(|p| p.to_string_lossy().into_owned())
@@ -227,12 +288,26 @@ pub fn detect_security_status(
     let dir = exe.as_deref().and_then(Path::parent);
     let mut status = SecurityStatus {
         vbs_status: u32::MAX,
-        ryzenadj_dll_found: locate(configured_dll, dir, "libryzenadj.dll"),
-        ryzenadj_cli_found: locate(configured_cli, dir, "ryzenadj.exe"),
         ..Default::default()
     };
     #[cfg(windows)]
     windows::security(&mut status);
+    let mut path_warnings = Vec::new();
+    status.ryzenadj_dll_found = locate(
+        configured_dll,
+        dir,
+        "libryzenadj.dll",
+        status.is_elevated,
+        &mut path_warnings,
+    );
+    status.ryzenadj_cli_found = locate(
+        configured_cli,
+        dir,
+        "ryzenadj.exe",
+        status.is_elevated,
+        &mut path_warnings,
+    );
+    status.warnings.extend(path_warnings);
     if !status.is_elevated {
         status
             .warnings

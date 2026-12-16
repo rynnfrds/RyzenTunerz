@@ -1,5 +1,16 @@
 use serde::{Deserialize, Serialize};
 
+/// Shared hardware safety tuning bounds used across UI validation, adaptive config, and core safety checks.
+pub const MIN_POWER_LIMIT_MW: u32 = 8_000;
+pub const MIN_TCTL_TEMP_C: u32 = 50;
+pub const MAX_TCTL_TEMP_C: u32 = 100;
+pub const MIN_TIME_CONSTANT_S: u32 = 1;
+pub const MAX_TIME_CONSTANT_S: u32 = 900;
+pub const MIN_IGPU_CLOCK_MHZ: u32 = 200;
+pub const MAX_IGPU_CLOCK_MHZ: u32 = 3_000;
+pub const MIN_CO_ALL_CORE: i32 = -30;
+pub const MAX_CO_ALL_CORE: i32 = 0;
+
 /// Supported AMD Ryzen Mobile processor families matching FlyGoat RyzenAdj `enum ryzen_family`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -373,6 +384,9 @@ pub struct WindowsPowerConfig {
     pub boost_mode: Option<ProcessorBoostMode>,
     pub min_processor_state: Option<u8>,
     pub max_processor_state: Option<u8>,
+    pub dc_boost_mode: Option<ProcessorBoostMode>,
+    pub dc_min_processor_state: Option<u8>,
+    pub dc_max_processor_state: Option<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

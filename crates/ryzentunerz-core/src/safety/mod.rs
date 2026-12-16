@@ -1,7 +1,10 @@
 use crate::backend::{BackendError, HardwareBackend, TuningParamCommand};
 use ryzentunerz_common::{
-    ApplyParamStatus, Capabilities, CpuPowerHint, HardwareInfo, OemSnapshot, OemSnapshotSource,
-    ParamReadback, RequestedVsActual, TuningParams, UserConsent, WindowsPowerConfig,
+    ApplyParamStatus, Capabilities, CpuPowerHint, HardwareInfo, MAX_CO_ALL_CORE,
+    MAX_IGPU_CLOCK_MHZ, MAX_TCTL_TEMP_C, MAX_TIME_CONSTANT_S, MIN_CO_ALL_CORE,
+    MIN_IGPU_CLOCK_MHZ, MIN_POWER_LIMIT_MW, MIN_TCTL_TEMP_C, MIN_TIME_CONSTANT_S, OemSnapshot,
+    OemSnapshotSource, ParamReadback, RequestedVsActual, TuningParams, UserConsent,
+    WindowsPowerConfig,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -17,6 +20,8 @@ pub enum SafetyError {
     },
     #[error("Power limits must satisfy STAPM <= slow PPT <= fast PPT")]
     InvalidHierarchy,
+    #[error("Cannot verify STAPM <= slow PPT <= fast PPT because firmware readback is missing a peer limit")]
+    UnverifiedHierarchy,
     #[error("OEM snapshot does not match this CPU")]
     SnapshotMismatch,
     #[error("Backend CPU family does not match detected hardware")]
@@ -38,7 +43,12 @@ fn bound(name: &'static str, value: i64, min: i64, max: i64) -> Result<(), Safet
 }
 
 pub fn encode_coall(offset: i32) -> Result<u32, SafetyError> {
-    bound("co_all_core", offset.into(), -30, 0)?;
+    bound(
+        "co_all_core",
+        offset.into(),
+        MIN_CO_ALL_CORE.into(),
+        MAX_CO_ALL_CORE.into(),
+    )?;
     Ok(if offset == 0 {
         0
     } else {
@@ -128,7 +138,7 @@ fn requests(
     add!(
         stapm_limit_mw,
         "mW",
-        8000,
+        i64::from(MIN_POWER_LIMIT_MW),
         info.family.max_safe_stapm_mw(),
         StapmLimitMw,
         stapm_limit,
@@ -137,7 +147,7 @@ fn requests(
     add!(
         slow_limit_mw,
         "mW",
-        8000,
+        i64::from(MIN_POWER_LIMIT_MW),
         ppt,
         SlowLimitMw,
         slow_limit,
@@ -146,21 +156,45 @@ fn requests(
     add!(
         fast_limit_mw,
         "mW",
-        8000,
+        i64::from(MIN_POWER_LIMIT_MW),
         ppt,
         FastLimitMw,
         fast_limit,
         true
     );
     hierarchy(p.stapm_limit_mw, p.slow_limit_mw, p.fast_limit_mw)?;
-    add!(tctl_temp_c, "°C", 50, 100, TctlTempC, tctl_temp, true);
-    add!(stapm_time_s, "s", 1, 900, StapmTimeS, stapm_time, true);
-    add!(slow_time_s, "s", 1, 900, SlowTimeS, slow_time, true);
+    add!(
+        tctl_temp_c,
+        "°C",
+        i64::from(MIN_TCTL_TEMP_C),
+        MAX_TCTL_TEMP_C,
+        TctlTempC,
+        tctl_temp,
+        true
+    );
+    add!(
+        stapm_time_s,
+        "s",
+        i64::from(MIN_TIME_CONSTANT_S),
+        MAX_TIME_CONSTANT_S,
+        StapmTimeS,
+        stapm_time,
+        true
+    );
+    add!(
+        slow_time_s,
+        "s",
+        i64::from(MIN_TIME_CONSTANT_S),
+        MAX_TIME_CONSTANT_S,
+        SlowTimeS,
+        slow_time,
+        true
+    );
     add!(
         igpu_clock_mhz,
         "MHz",
-        200,
-        3000,
+        i64::from(MIN_IGPU_CLOCK_MHZ),
+        MAX_IGPU_CLOCK_MHZ,
         GfxClkMhz,
         igpu_clock,
         consent.igpu_clock_accepted
@@ -298,21 +332,23 @@ pub fn apply_safe_tuning(
     let mut before = TuningParams::default();
     if pending.iter().any(|r| r.supported && r.unit == "mW") {
         before = limits(backend)?;
+        let req_stapm = params.stapm_limit_mw.filter(|_| caps.stapm_limit);
+        let req_slow = params.slow_limit_mw.filter(|_| caps.slow_limit);
+        let req_fast = params.fast_limit_mw.filter(|_| caps.fast_limit);
+        let eff_stapm = req_stapm.or(before.stapm_limit_mw);
+        let eff_slow = req_slow.or(before.slow_limit_mw);
+        let eff_fast = req_fast.or(before.fast_limit_mw);
+        let need_stapm = caps.stapm_limit && (req_slow.is_some() || req_fast.is_some());
+        let need_slow = caps.slow_limit && (req_stapm.is_some() || req_fast.is_some());
+        let need_fast = caps.fast_limit && (req_stapm.is_some() || req_slow.is_some());
+        if (need_stapm && eff_stapm.is_none())
+            || (need_slow && eff_slow.is_none())
+            || (need_fast && eff_fast.is_none())
+        {
+            return Err(SafetyError::UnverifiedHierarchy);
+        }
         // Partial profiles must also respect unchanged limits.
-        hierarchy(
-            params
-                .stapm_limit_mw
-                .filter(|_| caps.stapm_limit)
-                .or(before.stapm_limit_mw),
-            params
-                .slow_limit_mw
-                .filter(|_| caps.slow_limit)
-                .or(before.slow_limit_mw),
-            params
-                .fast_limit_mw
-                .filter(|_| caps.fast_limit)
-                .or(before.fast_limit_mw),
-        )?;
+        hierarchy(eff_stapm, eff_slow, eff_fast)?;
         // Raise upper limits first, lower sustained power first.
         pending.sort_by_key(|r| {
             if r.unit != "mW" {

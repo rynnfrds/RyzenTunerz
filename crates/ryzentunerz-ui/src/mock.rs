@@ -107,6 +107,9 @@ impl MockUiBackend {
                 boost_mode: p.ac_boost_mode,
                 min_processor_state: p.ac_min_state,
                 max_processor_state: p.ac_max_state,
+                dc_boost_mode: p.dc_boost_mode,
+                dc_min_processor_state: p.dc_min_state,
+                dc_max_processor_state: p.dc_max_state,
             },
         });
         self.state.config.profiles[0].tuning = self.tuning.clone();
@@ -156,6 +159,9 @@ impl MockUiBackend {
         p.ac_boost_mode = w.boost_mode.or(p.ac_boost_mode);
         p.ac_min_state = w.min_processor_state.or(p.ac_min_state);
         p.ac_max_state = w.max_processor_state.or(p.ac_max_state);
+        p.dc_boost_mode = w.dc_boost_mode.or(p.dc_boost_mode);
+        p.dc_min_state = w.dc_min_processor_state.or(p.dc_min_state);
+        p.dc_max_state = w.dc_max_processor_state.or(p.dc_max_state);
         let mut entries = Vec::new();
         for (name, value, unit) in tuning_values(&t) {
             if let Some(value) = value {

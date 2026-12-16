@@ -13,10 +13,10 @@ use crate::{
 };
 use ipc_server::{IpcEnvelope, IpcServerHandle, send_ipc_request, spawn_ipc_server};
 use ryzentunerz_common::{
-    ActiveAppOverride, AppRule, Capabilities, CoreStatusSnapshot, EventLogEntry, EventSeverity,
-    HardwareInfo, IpcRequest, IpcResponse, PIPE_NAME, PowerState, ProfileKind,
-    RequestedVsActual, RyzenTunerzConfig, SecurityStatus, TelemetrySnapshot, TuningParams,
-    WindowsPowerConfig,
+    ActiveAppOverride, AppRule, ApplyParamStatus, Capabilities, CoreStatusSnapshot,
+    EventLogEntry, EventSeverity, HardwareInfo, IpcRequest, IpcResponse, MOCK_PIPE_NAME, PIPE_NAME,
+    PowerState, ProfileKind, RequestedVsActual, RyzenTunerzConfig, SecurityStatus,
+    TelemetrySnapshot, TuningParams, WindowsPowerConfig,
 };
 use std::{
     collections::VecDeque,
@@ -28,7 +28,7 @@ use std::{
     ptr::null,
     sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
     thread::{self, JoinHandle},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
 use windows_sys::Win32::{
@@ -106,22 +106,72 @@ fn attach_parent_console() {
 }
 
 fn current_windows_power_from_state(state: &PowerState) -> WindowsPowerConfig {
-    let (boost_mode, min_processor_state, max_processor_state) = if state.ac_online {
-        (state.ac_boost_mode, state.ac_min_state, state.ac_max_state)
-    } else {
-        (state.dc_boost_mode, state.dc_min_state, state.dc_max_state)
-    };
     WindowsPowerConfig {
         power_mode: Some(state.active_power_mode),
         power_plan_guid: Some(state.active_plan_guid.clone()),
-        boost_mode,
-        min_processor_state,
-        max_processor_state,
+        boost_mode: state.ac_boost_mode,
+        min_processor_state: state.ac_min_state,
+        max_processor_state: state.ac_max_state,
+        dc_boost_mode: state.dc_boost_mode,
+        dc_min_processor_state: state.dc_min_state,
+        dc_max_processor_state: state.dc_max_state,
     }
+}
+
+fn verified_limits_from_report(report: &RequestedVsActual) -> Option<TuningParams> {
+    let mut verified = TuningParams::default();
+    let mut any = false;
+    for entry in &report.entries {
+        if !matches!(
+            entry.status,
+            ApplyParamStatus::Applied | ApplyParamStatus::ClampedByFirmware
+        ) {
+            continue;
+        }
+        let Some(val) = entry.actual.filter(|v| v.is_finite() && *v > 0.0) else {
+            continue;
+        };
+        let rounded = val.round() as u32;
+        match entry.name.as_str() {
+            "stapm_limit_mw" => {
+                verified.stapm_limit_mw = Some(rounded);
+                any = true;
+            }
+            "slow_limit_mw" => {
+                verified.slow_limit_mw = Some(rounded);
+                any = true;
+            }
+            "fast_limit_mw" => {
+                verified.fast_limit_mw = Some(rounded);
+                any = true;
+            }
+            "tctl_temp_c" => {
+                verified.tctl_temp_c = Some(rounded);
+                any = true;
+            }
+            "stapm_time_s" => {
+                verified.stapm_time_s = Some(rounded);
+                any = true;
+            }
+            "slow_time_s" => {
+                verified.slow_time_s = Some(rounded);
+                any = true;
+            }
+            _ => {}
+        }
+    }
+    any.then_some(verified)
+}
+
+#[derive(Clone)]
+enum LastAppliedSource {
+    Profile(String),
+    AdHoc(TuningParams, WindowsPowerConfig),
 }
 
 pub struct CoreApp {
     is_mock: bool,
+    persist_config: bool,
     config_path: PathBuf,
     config: RyzenTunerzConfig,
     hardware: HardwareInfo,
@@ -135,7 +185,8 @@ pub struct CoreApp {
     telemetry_subscribed: bool,
     adaptive_engine: AdaptiveEngine,
     active_app_override: Option<ActiveAppOverride>,
-    last_applied_tuning: Option<TuningParams>,
+    last_verified_limits: Option<TuningParams>,
+    last_applied_source: Option<LastAppliedSource>,
     requested_vs_actual: Option<RequestedVsActual>,
     recent_events: VecDeque<EventLogEntry>,
     tray_handle: Option<TrayHandle>,
@@ -144,8 +195,18 @@ pub struct CoreApp {
 
 impl CoreApp {
     pub fn new(is_mock: bool, explicit_config: Option<&Path>) -> Result<Self, CoreError> {
+        let persist_config = !is_mock || explicit_config.is_some();
         let config_path = config::resolve_config_path(explicit_config);
-        let load = config::load_config(&config_path);
+        let load = if persist_config {
+            config::load_config(&config_path)
+        } else {
+            config::ConfigLoadResult {
+                config: RyzenTunerzConfig::default(),
+                path: config_path.clone(),
+                warning: Some("Mock mode running with isolated in-memory configuration.".into()),
+                recovered_from_corrupt: false,
+            }
+        };
         let hw = if is_mock {
             MockHardwareBackend::hardware_info()
         } else {
@@ -161,11 +222,43 @@ impl CoreApp {
         } else {
             Box::new(Win32PowerProvider::new())
         };
-        Self::with_providers(is_mock, config_path, load, hw, security, backend, power)
+        Self::with_providers_ext(
+            is_mock,
+            persist_config,
+            config_path,
+            load,
+            hw,
+            security,
+            backend,
+            power,
+        )
     }
 
     pub fn with_providers(
         is_mock: bool,
+        config_path: PathBuf,
+        load: config::ConfigLoadResult,
+        hardware: HardwareInfo,
+        security: SecurityStatus,
+        backend: Box<dyn HardwareBackend>,
+        power: Box<dyn PowerProvider>,
+    ) -> Result<Self, CoreError> {
+        Self::with_providers_ext(
+            is_mock,
+            true,
+            config_path,
+            load,
+            hardware,
+            security,
+            backend,
+            power,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_providers_ext(
+        is_mock: bool,
+        persist_config: bool,
         config_path: PathBuf,
         load: config::ConfigLoadResult,
         mut hardware: HardwareInfo,
@@ -178,9 +271,7 @@ impl CoreApp {
         }
         let capabilities =
             hardware::effective_capabilities(hardware.family, backend.status().available);
-        let power_state = power.read_state().unwrap_or_default();
 
-        let mut cfg = load.config;
         let mut events = VecDeque::with_capacity(MAX_EVENT_LOG);
         if let Some(warn) = load.warning {
             events.push_back(EventLogEntry {
@@ -191,17 +282,33 @@ impl CoreApp {
             });
         }
 
+        let (power_state, oem_win_power) = match power.read_state() {
+            Ok(state) => {
+                let win = current_windows_power_from_state(&state);
+                (state, win)
+            }
+            Err(err) => {
+                events.push_back(EventLogEntry {
+                    timestamp_unix_ms: now_unix_ms(),
+                    severity: EventSeverity::Warning,
+                    category: "power".into(),
+                    message: format!(
+                        "Could not read Windows power state on startup; omitting Windows settings from OEM snapshot: {err}"
+                    ),
+                });
+                (PowerState::default(), WindowsPowerConfig::default())
+            }
+        };
+
+        let mut cfg = load.config;
+
         let mut dirty = false;
         let needs_oem = cfg
             .oem_snapshot
             .as_ref()
             .is_none_or(|o| o.family != hardware.family || o.cpu_brand != hardware.brand_name);
         if needs_oem {
-            let snap = safety::capture_oem_snapshot(
-                &mut *backend,
-                &hardware,
-                current_windows_power_from_state(&power_state),
-            );
+            let snap = safety::capture_oem_snapshot(&mut *backend, &hardware, oem_win_power);
             cfg.oem_snapshot = Some(snap);
             dirty = true;
         }
@@ -224,6 +331,7 @@ impl CoreApp {
 
         let mut app = Self {
             is_mock,
+            persist_config,
             config_path,
             config: cfg,
             hardware,
@@ -237,7 +345,8 @@ impl CoreApp {
             telemetry_subscribed: false,
             adaptive_engine: AdaptiveEngine::new(),
             active_app_override: None,
-            last_applied_tuning: None,
+            last_verified_limits: None,
+            last_applied_source: None,
             requested_vs_actual: None,
             recent_events: events,
             tray_handle: None,
@@ -255,7 +364,10 @@ impl CoreApp {
             ),
         );
 
-        if dirty && let Err(err) = config::save_config_atomic(&app.config_path, &app.config) {
+        if dirty
+            && app.persist_config
+            && let Err(err) = config::save_config_atomic(&app.config_path, &app.config)
+        {
             app.push_event(
                 EventSeverity::Warning,
                 "config",
@@ -379,6 +491,9 @@ impl CoreApp {
     }
 
     fn save_config(&mut self) {
+        if !self.persist_config {
+            return;
+        }
         if let Err(err) = config::save_config_atomic(&self.config_path, &self.config) {
             self.push_event(
                 EventSeverity::Warning,
@@ -481,7 +596,8 @@ impl CoreApp {
             );
         }
 
-        self.last_applied_tuning = Some(profile.tuning.clone());
+        self.last_verified_limits = verified_limits_from_report(&report);
+        self.last_applied_source = Some(LastAppliedSource::Profile(profile.id.clone()));
         self.requested_vs_actual = Some(report.clone());
 
         if !is_app_override {
@@ -518,7 +634,8 @@ impl CoreApp {
         self.adaptive_engine.reset();
         self.config.adaptive.enabled = false;
         self.config.active_profile_id = "oem_default".into();
-        self.last_applied_tuning = Some(oem.tuning.clone());
+        self.last_verified_limits = verified_limits_from_report(&report);
+        self.last_applied_source = Some(LastAppliedSource::Profile("oem_default".into()));
         self.requested_vs_actual = Some(report.clone());
         self.push_event(EventSeverity::Info, "safety", "Restored OEM default settings");
         self.save_config();
@@ -534,23 +651,78 @@ impl CoreApp {
             SystemEvent::Resume => {
                 self.push_event(EventSeverity::Info, "events", "System resumed from sleep");
                 if self.config.reapply_on_resume
-                    && let Some(expected) = self.last_applied_tuning.as_ref()
+                    && let Some(expected) = self.last_verified_limits.as_ref()
                 {
                     match safety::detect_sleep_reset(&mut *self.backend, expected) {
                         Ok(true) => {
-                            let target = self.effective_profile_id();
-                            let is_override = self.active_app_override.is_some();
-                            self.push_event(
-                                EventSeverity::Warning,
-                                "safety",
-                                format!("Detected sleep reset; re-applying '{target}'"),
-                            );
-                            if let Err(err) = self.apply_profile_internal(&target, is_override) {
-                                self.push_event(
-                                    EventSeverity::Error,
-                                    "safety",
-                                    format!("Re-apply after sleep failed: {err}"),
-                                );
+                            let source = self.last_applied_source.clone();
+                            match source {
+                                Some(LastAppliedSource::AdHoc(tuning, win_cfg)) => {
+                                    self.push_event(
+                                        EventSeverity::Warning,
+                                        "safety",
+                                        "Detected sleep reset; re-applying ad-hoc tuning",
+                                    );
+                                    let id = self.effective_profile_id();
+                                    match safety::apply_safe_tuning(
+                                        &mut *self.backend,
+                                        &id,
+                                        &tuning,
+                                        &self.hardware,
+                                        &self.capabilities,
+                                        &self.config.consent,
+                                    ) {
+                                        Ok(mut report) => {
+                                            if let Err(err) = self.apply_windows_power_safe(
+                                                &win_cfg,
+                                                &mut report.warnings,
+                                            ) {
+                                                report.warnings.push(format!(
+                                                    "Windows power update failed: {err}"
+                                                ));
+                                            }
+                                            self.last_verified_limits =
+                                                verified_limits_from_report(&report);
+                                            self.requested_vs_actual = Some(report);
+                                        }
+                                        Err(err) => {
+                                            self.push_event(
+                                                EventSeverity::Error,
+                                                "safety",
+                                                format!("Re-apply ad-hoc after sleep failed: {err}"),
+                                            );
+                                        }
+                                    }
+                                }
+                                Some(LastAppliedSource::Profile(id)) => {
+                                    let is_override = self.active_app_override.is_some();
+                                    self.push_event(
+                                        EventSeverity::Warning,
+                                        "safety",
+                                        format!("Detected sleep reset; re-applying '{id}'"),
+                                    );
+                                    if let Err(err) = self.apply_profile_internal(&id, is_override)
+                                    {
+                                        self.push_event(
+                                            EventSeverity::Error,
+                                            "safety",
+                                            format!("Re-apply after sleep failed: {err}"),
+                                        );
+                                    }
+                                }
+                                None => {
+                                    let target = self.effective_profile_id();
+                                    let is_override = self.active_app_override.is_some();
+                                    if let Err(err) =
+                                        self.apply_profile_internal(&target, is_override)
+                                    {
+                                        self.push_event(
+                                            EventSeverity::Error,
+                                            "safety",
+                                            format!("Re-apply after sleep failed: {err}"),
+                                        );
+                                    }
+                                }
                             }
                         }
                         Ok(false) => {}
@@ -622,24 +794,32 @@ impl CoreApp {
                     .active_app_override
                     .as_ref()
                     .map_or_else(|| self.config.active_profile_id.clone(), |o| o.previous_profile_id.clone());
-                self.active_app_override = Some(ActiveAppOverride {
-                    rule_id: rule.id.clone(),
-                    rule_name: rule.name.clone(),
-                    exe_name: exe_name.to_string(),
-                    profile_id: rule.profile_id.clone(),
-                    previous_profile_id: previous,
-                });
-                self.push_event(
-                    EventSeverity::Info,
-                    "app_profile",
-                    format!("Foreground '{}' matched rule '{}' -> '{}'", exe_name, rule.name, rule.profile_id),
-                );
-                if let Err(err) = self.apply_profile_internal(&rule.profile_id, true) {
-                    self.push_event(
-                        EventSeverity::Warning,
-                        "app_profile",
-                        format!("Failed to apply app rule '{}': {err}", rule.name),
-                    );
+                match self.apply_profile_internal(&rule.profile_id, true) {
+                    Ok(_) => {
+                        self.active_app_override = Some(ActiveAppOverride {
+                            rule_id: rule.id.clone(),
+                            rule_name: rule.name.clone(),
+                            exe_name: exe_name.to_string(),
+                            profile_id: rule.profile_id.clone(),
+                            previous_profile_id: previous,
+                        });
+                        self.push_event(
+                            EventSeverity::Info,
+                            "app_profile",
+                            format!(
+                                "Foreground '{}' matched rule '{}' -> '{}'",
+                                exe_name, rule.name, rule.profile_id
+                            ),
+                        );
+                        self.sync_tray();
+                    }
+                    Err(err) => {
+                        self.push_event(
+                            EventSeverity::Warning,
+                            "app_profile",
+                            format!("Failed to apply app rule '{}': {err}", rule.name),
+                        );
+                    }
                 }
             }
             None => {
@@ -660,6 +840,7 @@ impl CoreApp {
                             format!("Failed to restore previous profile '{}': {err}", restore_id),
                         );
                     }
+                    self.sync_tray();
                 }
             }
         }
@@ -671,6 +852,17 @@ impl CoreApp {
             return false;
         }
         let telemetry = self.refresh_telemetry();
+        let actual_stapm_mw = telemetry
+            .stapm_limit_w
+            .filter(|w| w.is_finite() && *w > 0.0)
+            .map(|w| (w * 1000.0).round() as u32)
+            .or_else(|| {
+                self.backend
+                    .read_current_limits()
+                    .ok()
+                    .and_then(|l| l.stapm_limit_mw)
+            });
+
         let effective_id = self.effective_profile_id();
         let baseline_stapm = profiles::find_profile(&self.config.profiles, &effective_id)
             .and_then(|p| p.tuning.stapm_limit_mw)
@@ -686,19 +878,20 @@ impl CoreApp {
                     .conservative_baseline_mw(&self.hardware.brand_name)
             });
 
-        let Some(adjustment) = self.adaptive_engine.evaluate(
+        let Some(proposal) = self.adaptive_engine.propose(
             &self.config.adaptive,
             &telemetry,
             &self.power_state,
             &self.hardware,
             baseline_stapm,
+            actual_stapm_mw,
             now_ms,
         ) else {
             return false;
         };
 
         let target_params = TuningParams {
-            stapm_limit_mw: Some(adjustment.target_stapm_mw),
+            stapm_limit_mw: Some(proposal.target_stapm_mw),
             ..Default::default()
         };
         match safety::apply_safe_tuning(
@@ -710,21 +903,55 @@ impl CoreApp {
             &self.config.consent,
         ) {
             Ok(report) => {
+                let entry = report
+                    .entries
+                    .iter()
+                    .find(|e| e.name == "stapm_limit_mw");
+                let succeeded = entry.is_some_and(|e| {
+                    matches!(
+                        e.status,
+                        ApplyParamStatus::Applied | ApplyParamStatus::ClampedByFirmware
+                    )
+                });
+                let applied_mw = entry
+                    .and_then(|e| e.actual)
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .map(|v| v.round() as u32);
+                self.adaptive_engine
+                    .record_outcome(now_ms, applied_mw, proposal.clone(), succeeded);
                 self.requested_vs_actual = Some(report);
-                if let Some(applied) = &mut self.last_applied_tuning {
-                    applied.stapm_limit_mw = Some(adjustment.target_stapm_mw);
+
+                if succeeded {
+                    if let (Some(verified), Some(mw)) =
+                        (&mut self.last_verified_limits, applied_mw)
+                    {
+                        verified.stapm_limit_mw = Some(mw);
+                    }
+                    self.push_event(
+                        EventSeverity::Info,
+                        "adaptive",
+                        format!(
+                            "{} STAPM to {} mW ({})",
+                            proposal.action,
+                            applied_mw.unwrap_or(proposal.target_stapm_mw),
+                            proposal.reason
+                        ),
+                    );
+                } else {
+                    self.push_event(
+                        EventSeverity::Warning,
+                        "adaptive",
+                        format!(
+                            "Adaptive STAPM {} mW rejected/unavailable (actual {:?} mW)",
+                            proposal.target_stapm_mw, applied_mw
+                        ),
+                    );
                 }
-                self.push_event(
-                    EventSeverity::Info,
-                    "adaptive",
-                    format!(
-                        "{} STAPM to {} mW ({})",
-                        adjustment.action, adjustment.target_stapm_mw, adjustment.reason
-                    ),
-                );
-                true
+                succeeded
             }
             Err(err) => {
+                self.adaptive_engine
+                    .record_outcome(now_ms, actual_stapm_mw, proposal, false);
                 self.push_event(
                     EventSeverity::Warning,
                     "adaptive",
@@ -820,8 +1047,10 @@ impl CoreApp {
             );
             return;
         }
-        // Connect to the running core daemon over Named Pipe IPC even when core is in --mock mode.
         let mut cmd = Command::new(&ui_exe);
+        if self.is_mock {
+            cmd.args(["--pipe", MOCK_PIPE_NAME]);
+        }
         if let Err(err) = cmd.spawn() {
             self.push_event(
                 EventSeverity::Error,
@@ -896,10 +1125,22 @@ impl CoreApp {
             IpcRequest::DeleteProfile { profile_id } => {
                 match profiles::delete_profile(&mut self.config.profiles, &profile_id) {
                     Ok(()) => {
-                        if self.config.active_profile_id == profile_id {
+                        self.config.app_rules.retain(|r| r.profile_id != profile_id);
+                        let was_active = self.config.active_profile_id == profile_id;
+                        if was_active {
                             self.config.active_profile_id = "oem_default".into();
                         }
-                        self.config.app_rules.retain(|r| r.profile_id != profile_id);
+                        if self
+                            .active_app_override
+                            .as_ref()
+                            .is_some_and(|o| o.profile_id == profile_id)
+                        {
+                            self.active_app_override = None;
+                            let target = self.config.active_profile_id.clone();
+                            let _ = self.apply_profile_internal(&target, false);
+                        } else if was_active {
+                            let _ = self.apply_profile_internal("oem_default", false);
+                        }
                         self.save_config();
                         self.sync_tray();
                         (IpcResponse::Status(Box::new(self.status_snapshot())), false)
@@ -1000,7 +1241,9 @@ impl CoreApp {
                                 .warnings
                                 .push(format!("Windows power update failed: {err}"));
                         }
-                        self.last_applied_tuning = Some(tuning);
+                        self.last_verified_limits = verified_limits_from_report(&report);
+                        self.last_applied_source =
+                            Some(LastAppliedSource::AdHoc(tuning, windows_power));
                         self.requested_vs_actual = Some(report);
                         self.sync_tray();
                         (IpcResponse::Status(Box::new(self.status_snapshot())), false)
@@ -1104,10 +1347,37 @@ impl CoreApp {
                 if rule.id.trim().is_empty() {
                     rule.id = format!("rule_{}", now_unix_ms());
                 }
-                if let Some(existing) = self.config.app_rules.iter_mut().find(|r| r.id == rule.id) {
+                let rule_id = rule.id.clone();
+                let rule_enabled = rule.enabled;
+                let rule_profile_id = rule.profile_id.clone();
+                if let Some(existing) = self.config.app_rules.iter_mut().find(|r| r.id == rule_id) {
                     *existing = rule;
                 } else {
                     self.config.app_rules.push(rule);
+                }
+                if self
+                    .active_app_override
+                    .as_ref()
+                    .is_some_and(|o| o.rule_id == rule_id)
+                {
+                    if !rule_enabled {
+                        if let Some(ov) = self.active_app_override.take() {
+                            let _ = self.apply_profile_internal(&ov.previous_profile_id, true);
+                        }
+                    } else if self
+                        .active_app_override
+                        .as_ref()
+                        .is_some_and(|o| o.profile_id != rule_profile_id)
+                    {
+                        if self.apply_profile_internal(&rule_profile_id, true).is_ok() {
+                            if let Some(ov) = &mut self.active_app_override {
+                                ov.profile_id = rule_profile_id;
+                            }
+                        } else if let Some(ov) = self.active_app_override.take() {
+                            let _ = self.apply_profile_internal(&ov.previous_profile_id, true);
+                        }
+                    }
+                    self.sync_tray();
                 }
                 self.save_config();
                 (IpcResponse::Status(Box::new(self.status_snapshot())), false)
@@ -1191,31 +1461,68 @@ impl CoreApp {
                 ryzenadj_dll_path,
                 ryzenadj_cli_path,
             } => {
+                let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("ryzentunerz.exe"));
+                let exe_dir = exe.parent();
+                let clean_dll = ryzenadj_dll_path.filter(|s| !s.trim().is_empty());
+                let clean_cli = ryzenadj_cli_path.filter(|s| !s.trim().is_empty());
+                if let Some(path) = clean_dll.as_deref()
+                    && let Err(message) = hardware::validate_backend_binary_path(
+                        path,
+                        "libryzenadj.dll",
+                        self.security.is_elevated,
+                        exe_dir,
+                    )
+                {
+                    return (
+                        IpcResponse::Error {
+                            code: "restricted_backend_path".into(),
+                            message,
+                        },
+                        false,
+                    );
+                }
+                if let Some(path) = clean_cli.as_deref()
+                    && let Err(message) = hardware::validate_backend_binary_path(
+                        path,
+                        "ryzenadj.exe",
+                        self.security.is_elevated,
+                        exe_dir,
+                    )
+                {
+                    return (
+                        IpcResponse::Error {
+                            code: "restricted_backend_path".into(),
+                            message,
+                        },
+                        false,
+                    );
+                }
+
                 let startup_changed = self.config.start_with_windows != start_with_windows;
-                if startup_changed && !self.is_mock {
-                    let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("ryzentunerz.exe"));
-                    if let Err(err) = events::set_startup_task_enabled(
+                if startup_changed
+                    && !self.is_mock
+                    && let Err(err) = events::set_startup_task_enabled(
                         start_with_windows,
                         &exe,
                         self.security.is_elevated,
-                    ) {
-                        return (
-                            IpcResponse::Error {
-                                code: "startup_task_failed".into(),
-                                message: err.to_string(),
-                            },
-                            false,
-                        );
-                    }
+                    )
+                {
+                    return (
+                        IpcResponse::Error {
+                            code: "startup_task_failed".into(),
+                            message: err.to_string(),
+                        },
+                        false,
+                    );
                 }
-                let paths_changed = self.config.ryzenadj_dll_path != ryzenadj_dll_path
-                    || self.config.ryzenadj_cli_path != ryzenadj_cli_path;
+                let paths_changed = self.config.ryzenadj_dll_path != clean_dll
+                    || self.config.ryzenadj_cli_path != clean_cli;
                 self.config.theme = theme;
                 self.config.start_with_windows = start_with_windows;
                 self.config.reapply_on_resume = reapply_on_resume;
                 self.config.apply_profile_on_startup = apply_profile_on_startup;
-                self.config.ryzenadj_dll_path = ryzenadj_dll_path;
-                self.config.ryzenadj_cli_path = ryzenadj_cli_path;
+                self.config.ryzenadj_dll_path = clean_dll;
+                self.config.ryzenadj_cli_path = clean_cli;
 
                 if paths_changed && !self.is_mock {
                     self.security = hardware::detect_security_status(
@@ -1279,25 +1586,40 @@ pub fn run_daemon(is_mock: bool, explicit_config: Option<&Path>) -> Result<(), C
         .map_err(|e| CoreError::Tray(e.to_string()))?;
     app.set_tray_handle(tray_handle);
 
+    let pipe_name = if is_mock { MOCK_PIPE_NAME } else { PIPE_NAME };
     let mut ipc_server: IpcServerHandle =
-        spawn_ipc_server(PIPE_NAME, ipc_tx).map_err(|e| CoreError::Ipc(e.to_string()))?;
+        spawn_ipc_server(pipe_name, ipc_tx).map_err(|e| CoreError::Ipc(e.to_string()))?;
 
     let _tray_relay = spawn_relay("RyzenTunerz tray relay", tray_cmd_rx, core_tx.clone(), CoreMsg::Tray);
     let _evt_relay = spawn_relay("RyzenTunerz event relay", sys_evt_rx, core_tx.clone(), CoreMsg::System);
     let _ipc_relay = spawn_relay("RyzenTunerz IPC relay", ipc_rx, core_tx, CoreMsg::Ipc);
 
+    let mut next_adaptive_deadline: Option<Instant> = None;
+
     loop {
         let msg = if app.config.adaptive.enabled {
-            let timeout = Duration::from_millis(app.adaptive_interval_ms());
+            let now = Instant::now();
+            let deadline = next_adaptive_deadline
+                .get_or_insert_with(|| now + Duration::from_millis(app.adaptive_interval_ms()));
+            let timeout = deadline.saturating_duration_since(now);
+            if timeout.is_zero() {
+                app.run_adaptive_step(now_unix_ms());
+                next_adaptive_deadline =
+                    Some(Instant::now() + Duration::from_millis(app.adaptive_interval_ms()));
+                continue;
+            }
             match core_rx.recv_timeout(timeout) {
                 Ok(m) => Some(m),
                 Err(RecvTimeoutError::Timeout) => {
                     app.run_adaptive_step(now_unix_ms());
+                    next_adaptive_deadline =
+                        Some(Instant::now() + Duration::from_millis(app.adaptive_interval_ms()));
                     continue;
                 }
                 Err(RecvTimeoutError::Disconnected) => break,
             }
         } else {
+            next_adaptive_deadline = None;
             match core_rx.recv() {
                 Ok(m) => Some(m),
                 Err(_) => break,
@@ -1305,6 +1627,7 @@ pub fn run_daemon(is_mock: bool, explicit_config: Option<&Path>) -> Result<(), C
         };
 
         let Some(msg) = msg else { continue };
+        let prev_adaptive_enabled = app.config.adaptive.enabled;
         let should_quit = match msg {
             CoreMsg::Tray(cmd) => app.handle_tray_command(cmd),
             CoreMsg::System(evt) => {
@@ -1312,11 +1635,23 @@ pub fn run_daemon(is_mock: bool, explicit_config: Option<&Path>) -> Result<(), C
                 false
             }
             CoreMsg::Ipc(env) => {
+                let adaptive_reconfigured = matches!(
+                    env.request,
+                    IpcRequest::SetAdaptiveConfig { .. }
+                        | IpcRequest::RestoreOemSettings
+                        | IpcRequest::ApplyProfile { .. }
+                );
                 let (resp, quit) = app.handle_ipc_request(env.request);
+                if adaptive_reconfigured {
+                    next_adaptive_deadline = None;
+                }
                 let _ = env.reply.send(resp);
                 quit
             }
         };
+        if prev_adaptive_enabled != app.config.adaptive.enabled {
+            next_adaptive_deadline = None;
+        }
         if should_quit {
             break;
         }
@@ -1419,6 +1754,7 @@ pub fn run_from_args() -> Result<(), CoreError> {
     let mut is_version = false;
     let mut is_help = false;
     let mut config_path: Option<PathBuf> = None;
+    let mut explicit_pipe: Option<String> = None;
 
     let mut idx = 1;
     while idx < args.len() {
@@ -1435,6 +1771,14 @@ pub fn run_from_args() -> Result<(), CoreError> {
                     config_path = Some(PathBuf::from(&args[idx]));
                 } else {
                     return Err(CoreError::Message("--config requires a file path".into()));
+                }
+            }
+            "--pipe" => {
+                idx += 1;
+                if idx < args.len() {
+                    explicit_pipe = Some(args[idx].clone());
+                } else {
+                    return Err(CoreError::Message("--pipe requires a pipe name".into()));
                 }
             }
             other => {
@@ -1458,6 +1802,7 @@ pub fn run_from_args() -> Result<(), CoreError> {
         println!("  --mock            Run with MockHardwareBackend and MockPowerProvider");
         println!("  --smoke-test      Run read-only hardware check and safe mock verification");
         println!("  --status          Query active core daemon over Named Pipe IPC");
+        println!("  --pipe <NAME>     Override IPC pipe endpoint for --status");
         println!("  --config <PATH>   Use explicit TOML configuration file");
         println!("  --portable        Prefer ryzentunerz.toml alongside executable");
         println!("  -V, --version     Print version");
@@ -1467,8 +1812,9 @@ pub fn run_from_args() -> Result<(), CoreError> {
         return run_smoke_test();
     }
     if is_status {
+        let pipe = explicit_pipe.as_deref().unwrap_or(if is_mock { MOCK_PIPE_NAME } else { PIPE_NAME });
         let resp = send_ipc_request(
-            PIPE_NAME,
+            pipe,
             &IpcRequest::GetStatus {
                 include_telemetry: true,
             },

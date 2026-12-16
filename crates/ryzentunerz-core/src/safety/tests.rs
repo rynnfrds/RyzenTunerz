@@ -259,3 +259,17 @@ fn unverified_baseline_and_snapshot_identity() {
     ));
     assert!(b.applied_commands().is_empty());
 }
+
+#[test]
+fn rejects_partial_power_write_when_peer_readback_missing() {
+    let mut b = MockHardwareBackend::with_oem_limits(TuningParams::default());
+    let partial = TuningParams {
+        stapm_limit_mw: Some(25_000),
+        ..Default::default()
+    };
+    assert!(matches!(
+        apply_safe_tuning(&mut b, "partial", &partial, &info(), &caps(), &accepted()),
+        Err(SafetyError::UnverifiedHierarchy)
+    ));
+    assert!(b.applied_commands().is_empty());
+}

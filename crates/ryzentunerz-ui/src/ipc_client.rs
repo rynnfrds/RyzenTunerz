@@ -9,7 +9,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use ryzentunerz_common::{IpcRequest, IpcResponse, PIPE_NAME, decode_json_line, encode_json_line};
+use ryzentunerz_common::{
+    IpcRequest, IpcResponse, MAX_IPC_FRAME_BYTES, PIPE_NAME, decode_json_line, encode_json_line,
+};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE},
     Storage::FileSystem::{OPEN_EXISTING, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT},
@@ -68,11 +70,18 @@ fn pipe_name(name: &str) -> Vec<u16> {
 }
 
 fn request(endpoint: &str, req: IpcRequest) -> Result<IpcResponse, String> {
+    let deadline = Instant::now() + Duration::from_secs(10);
     let line = encode_json_line(&req).map_err(|e| e.to_string())?;
+    if line.len() > MAX_IPC_FRAME_BYTES {
+        return Err("IPC request exceeds maximum frame size".into());
+    }
     let name = pipe_name(endpoint);
     // SAFETY: name is NUL terminated. No pointers outlive the synchronous calls.
     let handle = unsafe {
         WaitNamedPipeW(name.as_ptr(), 300);
+        if Instant::now() >= deadline {
+            return Err("Core connection timed out".into());
+        }
         CreateFileW(
             name.as_ptr(),
             GENERIC_READ | GENERIC_WRITE,
@@ -87,6 +96,9 @@ fn request(endpoint: &str, req: IpcRequest) -> Result<IpcResponse, String> {
         return Err(io::Error::last_os_error().to_string());
     }
     let pipe = Pipe(handle);
+    if Instant::now() >= deadline {
+        return Err("Core connection timed out".into());
+    }
     let mut written = 0;
     let size = u32::try_from(line.len()).map_err(|_| "IPC message too large")?;
     // SAFETY: line contains size bytes and written points to a valid u32.
@@ -97,7 +109,6 @@ fn request(endpoint: &str, req: IpcRequest) -> Result<IpcResponse, String> {
         return Err("Incomplete IPC write".into());
     }
     let mut bytes = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if Instant::now() >= deadline {
             return Err("Core response timed out".into());
@@ -123,19 +134,26 @@ fn request(endpoint: &str, req: IpcRequest) -> Result<IpcResponse, String> {
         }
         let mut chunk = [0u8; 8192];
         let mut read = 0;
-        let len = available.min(chunk.len() as u32);
+        let remaining = MAX_IPC_FRAME_BYTES.saturating_sub(bytes.len()) + 1;
+        let len = (available as usize).min(chunk.len()).min(remaining) as u32;
         // SAFETY: len is bounded by the writable buffer and this is the sole reader.
         if unsafe { ReadFile(pipe.0, chunk.as_mut_ptr(), len, &mut read, null_mut()) } == 0 {
             return Err(io::Error::last_os_error().to_string());
         }
         let chunk = &chunk[..read as usize];
-        if let Some(end) = chunk.iter().position(|&b| b == b'\n') {
+        let scan_end = chunk
+            .len()
+            .min(MAX_IPC_FRAME_BYTES.saturating_sub(bytes.len()) + 1);
+        if let Some(end) = chunk[..scan_end].iter().position(|&b| b == b'\n') {
+            if bytes.len() + end > MAX_IPC_FRAME_BYTES {
+                return Err("Invalid IPC response size".into());
+            }
             bytes.extend_from_slice(&chunk[..end]);
             let json = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
             return decode_json_line(json).map_err(|e| e.to_string());
         }
         bytes.extend_from_slice(chunk);
-        if read == 0 || bytes.len() > 8 * 1024 * 1024 {
+        if read == 0 || bytes.len() > MAX_IPC_FRAME_BYTES {
             return Err("Invalid IPC response size".into());
         }
     }
@@ -185,11 +203,7 @@ pub struct Client {
 }
 
 impl Client {
-    pub fn connect(ctx: egui::Context, mode: Connect) -> Self {
-        Self::connect_to(ctx, mode, PIPE_NAME.to_owned())
-    }
-
-    fn connect_to(ctx: egui::Context, mode: Connect, endpoint: String) -> Self {
+    pub fn connect_to(ctx: egui::Context, mode: Connect, endpoint: String) -> Self {
         let (tx, rx) = mpsc::channel();
         let (out, replies) = mpsc::channel();
         let (done, stopped) = mpsc::channel();

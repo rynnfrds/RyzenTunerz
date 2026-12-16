@@ -549,3 +549,132 @@ fn integration_named_pipe_ipc_roundtrip() {
         Some(45_000)
     );
 }
+
+#[test]
+fn integration_oem_restore_preserves_separate_ac_and_dc_settings() {
+    use ryzentunerz_common::ProcessorBoostMode;
+
+    let dir = TempConfigDir::new("acdc_oem");
+    let hw = Arc::new(Mutex::new(MockHardwareBackend::default()));
+    let mut pw_inner = MockPowerProvider::default();
+    pw_inner
+        .set_processor_settings(true, Some(ProcessorBoostMode::Aggressive), Some(10), Some(100))
+        .unwrap();
+    pw_inner
+        .set_processor_settings(false, Some(ProcessorBoostMode::Disabled), Some(5), Some(75))
+        .unwrap();
+    let pw = Arc::new(Mutex::new(pw_inner));
+    let mut app = make_test_app(dir.config_file(), Arc::clone(&hw), Arc::clone(&pw));
+
+    // Modify both AC and DC away from OEM while unplugged (DC)
+    app.handle_ipc_request(IpcRequest::SetProcessorPowerSettings {
+        ac: true,
+        boost_mode: Some(ProcessorBoostMode::Disabled),
+        min_state: Some(50),
+        max_state: Some(80),
+    });
+    app.handle_ipc_request(IpcRequest::SetProcessorPowerSettings {
+        ac: false,
+        boost_mode: Some(ProcessorBoostMode::Aggressive),
+        min_state: Some(25),
+        max_state: Some(100),
+    });
+    pw.lock().unwrap().set_ac_online(false);
+
+    let (resp, _) = app.handle_ipc_request(IpcRequest::RestoreOemSettings);
+    assert!(matches!(resp, IpcResponse::Status(_)));
+    let state = pw.lock().unwrap().read_state().unwrap();
+    assert_eq!(state.ac_boost_mode, Some(ProcessorBoostMode::Aggressive));
+    assert_eq!(state.ac_min_state, Some(10));
+    assert_eq!(state.ac_max_state, Some(100));
+    assert_eq!(state.dc_boost_mode, Some(ProcessorBoostMode::Disabled));
+    assert_eq!(state.dc_min_state, Some(5));
+    assert_eq!(state.dc_max_state, Some(75));
+}
+
+#[test]
+fn integration_adhoc_resume_reapplies_adhoc_after_sleep_reset() {
+    let dir = TempConfigDir::new("adhoc_resume");
+    let hw = Arc::new(Mutex::new(MockHardwareBackend::default()));
+    let pw = Arc::new(Mutex::new(MockPowerProvider::default()));
+    let mut app = make_test_app(dir.config_file(), Arc::clone(&hw), pw);
+
+    app.handle_ipc_request(IpcRequest::ApplyAdHocTuning {
+        tuning: TuningParams {
+            stapm_limit_mw: Some(27_000),
+            slow_limit_mw: Some(32_000),
+            fast_limit_mw: Some(38_000),
+            tctl_temp_c: Some(81),
+            ..Default::default()
+        },
+        windows_power: WindowsPowerConfig::default(),
+    });
+    assert_eq!(
+        hw.lock().unwrap().read_current_limits().unwrap().stapm_limit_mw,
+        Some(27_000)
+    );
+
+    hw.lock().unwrap().simulate_sleep_reset();
+    assert_eq!(
+        hw.lock().unwrap().read_current_limits().unwrap().stapm_limit_mw,
+        Some(45_000)
+    );
+
+    app.handle_system_event(SystemEvent::Resume);
+    assert_eq!(
+        hw.lock().unwrap().read_current_limits().unwrap().stapm_limit_mw,
+        Some(27_000)
+    );
+}
+
+#[test]
+fn integration_backend_path_validation_rejects_unc_and_untrusted_elevated_paths() {
+    let dir = TempConfigDir::new("path_sec");
+    let hw = Arc::new(Mutex::new(MockHardwareBackend::default()));
+    let pw = Arc::new(Mutex::new(MockPowerProvider::default()));
+    let mut app = make_test_app(dir.config_file(), hw, pw);
+
+    let (resp, _) = app.handle_ipc_request(IpcRequest::UpdateSettings {
+        theme: ryzentunerz_common::ThemeMode::Dark,
+        start_with_windows: false,
+        reapply_on_resume: true,
+        apply_profile_on_startup: false,
+        ryzenadj_dll_path: Some(r"\\evil-server\share\libryzenadj.dll".into()),
+        ryzenadj_cli_path: None,
+    });
+    assert!(matches!(
+        resp,
+        IpcResponse::Error { ref code, .. } if code == "restricted_backend_path"
+    ));
+
+    let err = hardware::validate_backend_binary_path(
+        r"C:\Temp\evil.dll",
+        "libryzenadj.dll",
+        true,
+        Some(&dir.path),
+    );
+    assert!(err.is_err());
+
+    let untrusted_file = dir.path.join("libryzenadj.dll");
+    fs::write(&untrusted_file, b"stub").unwrap();
+    let other_exe_dir = dir.path.join("app_bin");
+    fs::create_dir_all(&other_exe_dir).unwrap();
+    let elevated_err = hardware::validate_backend_binary_path(
+        untrusted_file.to_str().unwrap(),
+        "libryzenadj.dll",
+        true,
+        Some(&other_exe_dir),
+    );
+    assert!(elevated_err.is_err());
+}
+
+#[test]
+fn integration_mock_mode_without_explicit_config_stays_in_memory() {
+    let mut app = CoreApp::new(true, None).expect("mock CoreApp without config");
+    assert!(app.status_snapshot().is_mock);
+    let (resp, _) = app.handle_ipc_request(IpcRequest::ApplyProfile {
+        profile_id: "eco".into(),
+    });
+    assert!(matches!(resp, IpcResponse::Status(_)));
+    assert_eq!(app.effective_profile_id(), "eco");
+}

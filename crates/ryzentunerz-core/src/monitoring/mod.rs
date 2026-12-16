@@ -58,6 +58,12 @@ impl TelemetryCollector {
         };
         #[cfg(windows)]
         if !mock {
+            if self.previous.is_none()
+                && let Some(seed) = windows::cpu_times()
+            {
+                self.previous = Some(seed);
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
             if let Some(now) = windows::cpu_times() {
                 snapshot.cpu_util_percent = self
                     .previous

@@ -8,6 +8,10 @@ use crate::types::{
 
 /// Named pipe endpoint for `ryzentunerz-core` <-> `ryzentunerz-ui` local communication.
 pub const PIPE_NAME: &str = r"\\.\pipe\RyzenTunerzIpc";
+/// Isolated named pipe endpoint used when `ryzentunerz.exe` runs with `--mock`.
+pub const MOCK_PIPE_NAME: &str = r"\\.\pipe\RyzenTunerzIpcMock";
+/// Maximum serialized JSON-line IPC frame size enforced by both core and UI.
+pub const MAX_IPC_FRAME_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum IpcCodecError {

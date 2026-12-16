@@ -47,7 +47,7 @@ try {
     $CoreProc = Start-Process -FilePath $CoreExe -ArgumentList @("--mock", "--config", $TempCfg) -PassThru
     $pipeReady = $false
     while ($sw.ElapsedMilliseconds -lt 10000) {
-        if (Test-Path "\\.\pipe\RyzenTunerzIpc") {
+        if (Test-Path "\\.\pipe\RyzenTunerzIpcMock") {
             $pipeReady = $true
             break
         }
@@ -86,8 +86,8 @@ try {
     $wallElapsed = ((Get-Date) - $wallStart).TotalSeconds
     $idleCpuPct = (($cpuEnd - $cpuStart) / ($wallElapsed * $LogicalCpus)) * 100.0
 
-    # 2. Measure GUI open & close lifecycle
-    $UiProc = Start-Process -FilePath $UiExe -ArgumentList @("--mock") -PassThru
+    # 2. Measure GUI open & close lifecycle against isolated mock pipe
+    $UiProc = Start-Process -FilePath $UiExe -ArgumentList @("--pipe", "\\.\pipe\RyzenTunerzIpcMock") -PassThru
     Start-Sleep -Milliseconds 2500
     $UiProc.Refresh()
     $CoreProc.Refresh()

@@ -27,6 +27,8 @@ fn validate(config: &AdaptiveConfig) -> Option<&'static str> {
         Some("Recovery temperature must be below the high threshold.")
     } else if config.cpu_low_percent >= config.cpu_high_percent {
         Some("Low load must be below high load.")
+    } else if config.min_stapm_mw < MIN_POWER_LIMIT_MW {
+        Some("Minimum STAPM must be at least 8000 mW.")
     } else if config.min_stapm_mw > config.max_stapm_mw {
         Some("Minimum STAPM must not exceed maximum STAPM.")
     } else {
@@ -113,8 +115,20 @@ impl Workspace {
             panel(&mut cols[0], "Power budget", |ui| {
                 egui::Grid::new("step").show(ui, |ui| {
                     input(ui, "Adjustment step", &mut a.step_mw, 1..=cap, " mW");
-                    input(ui, "Minimum STAPM", &mut a.min_stapm_mw, 1000..=cap, " mW");
-                    input(ui, "Maximum STAPM", &mut a.max_stapm_mw, 1000..=cap, " mW");
+                    input(
+                        ui,
+                        "Minimum STAPM",
+                        &mut a.min_stapm_mw,
+                        MIN_POWER_LIMIT_MW..=cap,
+                        " mW",
+                    );
+                    input(
+                        ui,
+                        "Maximum STAPM",
+                        &mut a.max_stapm_mw,
+                        MIN_POWER_LIMIT_MW..=cap,
+                        " mW",
+                    );
                 });
             });
             panel(&mut cols[1], "Dedicated GPU headroom", |ui| {
@@ -146,6 +160,9 @@ impl Workspace {
                             "",
                         );
                     });
+                    if s.telemetry.as_ref().and_then(|t| t.dgpu_temp_c).is_none() {
+                        ui.weak("dGPU temp sensor unavailable; util trigger active if dGPU present.");
+                    }
                 });
             });
         });

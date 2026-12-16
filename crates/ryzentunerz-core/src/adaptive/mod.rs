@@ -13,6 +13,7 @@ pub struct AdaptiveEngine {
     baseline: Option<u32>,
     target: Option<u32>,
     thermal_hold: bool,
+    load_active: bool,
     last_adjustment: Option<u64>,
     pub recommended_interval_ms: u64,
     pub recent_decisions: VecDeque<AdaptiveDecisionEntry>,
@@ -28,6 +29,7 @@ impl AdaptiveEngine {
         self.target = None;
         self.baseline = None;
         self.thermal_hold = false;
+        self.load_active = false;
         self.last_adjustment = None;
         self.recommended_interval_ms = 0;
     }
@@ -44,13 +46,17 @@ impl AdaptiveEngine {
         }
     }
 
-    pub fn evaluate(
+    /// Evaluates telemetry and proposes a STAPM adjustment without committing `target` or
+    /// `recent_decisions` until `record_outcome` confirms the firmware write result.
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose(
         &mut self,
         cfg: &AdaptiveConfig,
         telemetry: &TelemetrySnapshot,
         power: &PowerState,
         hw: &HardwareInfo,
         baseline_stapm_mw: u32,
+        actual_stapm_mw: Option<u32>,
         now_ms: u64,
     ) -> Option<AdaptiveAdjustment> {
         if !cfg.enabled {
@@ -64,15 +70,28 @@ impl AdaptiveEngine {
             self.reset();
             self.baseline = Some(baseline_stapm_mw);
         }
+
         let hot = telemetry.tctl_temp_c.is_some_and(|t| t >= cfg.temp_high_c);
         let cool = telemetry
             .tctl_temp_c
             .is_some_and(|t| t.is_finite() && t >= 0. && t <= cfg.temp_recover_c);
+        let recovering_from_hold = self.thermal_hold && cool;
         if hot {
             self.thermal_hold = true;
         } else if cool {
             self.thermal_hold = false;
         }
+
+        // Hysteresis for CPU utilization interval switching using both cpu_high_percent and cpu_low_percent.
+        let cpu_pct = telemetry.cpu_util_percent;
+        if cpu_pct.is_finite() {
+            if cpu_pct >= cfg.cpu_high_percent {
+                self.load_active = true;
+            } else if cpu_pct <= cfg.cpu_low_percent {
+                self.load_active = false;
+            }
+        }
+
         let gpu = hw.has_dgpu
             && cfg.dgpu_headroom_enabled
             && (telemetry
@@ -81,12 +100,13 @@ impl AdaptiveEngine {
                 || telemetry
                     .dgpu_temp_c
                     .is_some_and(|t| t >= cfg.dgpu_temp_threshold_c));
-        self.recommended_interval_ms =
-            if !gpu && !self.thermal_hold && telemetry.cpu_util_percent <= cfg.cpu_low_percent {
-                cfg.idle_interval_ms
-            } else {
-                cfg.base_interval_ms
-            };
+
+        self.recommended_interval_ms = if gpu || self.thermal_hold || self.load_active {
+            cfg.base_interval_ms
+        } else {
+            cfg.idle_interval_ms
+        };
+
         if self
             .last_adjustment
             .is_some_and(|last| now_ms.saturating_sub(last) < cfg.cooldown_ms)
@@ -96,7 +116,13 @@ impl AdaptiveEngine {
 
         let upper = cfg.max_stapm_mw.min(hw.family.max_safe_stapm_mw());
         let lower = cfg.min_stapm_mw.min(upper);
-        let current = self.target.unwrap_or(baseline_stapm_mw);
+        let current = match (self.target, actual_stapm_mw) {
+            (Some(t), Some(a)) => t.min(a),
+            (Some(t), None) => t,
+            (None, Some(a)) => a,
+            (None, None) => baseline_stapm_mw,
+        };
+
         let mut ceiling = baseline_stapm_mw.min(upper);
         let mut reason = "Configured CPU power limit";
         if !power.ac_online && cfg.battery_eco_bias {
@@ -110,24 +136,32 @@ impl AdaptiveEngine {
                 reason = "Discrete GPU headroom";
             }
         }
+
         let next = if hot {
             reason = "CPU temperature high";
             current.saturating_sub(cfg.step_mw).min(ceiling)
         } else if current > ceiling {
             ceiling
-        } else if cool && current < ceiling {
-            reason = "CPU temperature recovered";
+        } else if cool && current < ceiling && (recovering_from_hold || self.load_active) {
+            reason = if recovering_from_hold {
+                "CPU temperature recovered"
+            } else {
+                "High CPU load"
+            };
             current.saturating_add(cfg.step_mw).min(ceiling)
         } else {
             current
         };
+
         let next = next.clamp(lower, upper);
-        // A low-power OEM profile may already be below the adaptive floor.
-        // Never raise the profile to that floor while hot or beyond its baseline.
-        if next == current || (next > current && (!cool || next > baseline_stapm_mw)) {
+        // Never raise power while hot/throttled, beyond baseline, or above current ceiling.
+        if next == current
+            || (next > current && (hot || self.thermal_hold || !cool || next > baseline_stapm_mw))
+        {
             return None;
         }
-        let decision = AdaptiveDecisionEntry {
+
+        Some(AdaptiveDecisionEntry {
             timestamp_unix_ms: now_ms,
             action: if next < current {
                 "Decrease"
@@ -137,13 +171,56 @@ impl AdaptiveEngine {
             .into(),
             reason: reason.into(),
             target_stapm_mw: next,
-        };
+        })
+    }
+
+    /// Commits the outcome of applying an adaptive proposal to hardware.
+    pub fn record_outcome(
+        &mut self,
+        now_ms: u64,
+        applied_stapm_mw: Option<u32>,
+        mut decision: AdaptiveAdjustment,
+        succeeded: bool,
+    ) {
         self.last_adjustment = Some(now_ms);
-        self.target = Some(next);
+        if succeeded {
+            let final_mw = applied_stapm_mw.unwrap_or(decision.target_stapm_mw);
+            if final_mw != decision.target_stapm_mw {
+                decision.reason = format!("{} (firmware applied {} mW)", decision.reason, final_mw);
+                decision.target_stapm_mw = final_mw;
+            }
+            self.target = Some(final_mw);
+        } else {
+            decision.action = format!("{} (failed)", decision.action);
+            if let Some(actual) = applied_stapm_mw {
+                decision.target_stapm_mw = actual;
+            }
+        }
         if self.recent_decisions.len() >= 64 {
             self.recent_decisions.pop_front();
         }
-        self.recent_decisions.push_back(decision.clone());
+        self.recent_decisions.push_back(decision);
+    }
+
+    pub fn evaluate(
+        &mut self,
+        cfg: &AdaptiveConfig,
+        telemetry: &TelemetrySnapshot,
+        power: &PowerState,
+        hw: &HardwareInfo,
+        baseline_stapm_mw: u32,
+        now_ms: u64,
+    ) -> Option<AdaptiveAdjustment> {
+        let decision = self.propose(
+            cfg,
+            telemetry,
+            power,
+            hw,
+            baseline_stapm_mw,
+            None,
+            now_ms,
+        )?;
+        self.record_outcome(now_ms, Some(decision.target_stapm_mw), decision.clone(), true);
         Some(decision)
     }
 }
@@ -284,5 +361,59 @@ mod tests {
             assert_eq!(engine.recommended_interval_ms, cfg.base_interval_ms);
         }
         assert_eq!(engine.recent_decisions.len(), 64);
+    }
+    #[test]
+    fn propose_uses_actual_limit_and_commits_only_on_outcome() {
+        let mut engine = AdaptiveEngine::new();
+        let cfg = enabled();
+        // Profile baseline is 45W, but user lowered STAPM ad-hoc to 22W and CPU is hot.
+        let proposal = engine
+            .propose(
+                &cfg,
+                &sample(90.),
+                &PowerState::default(),
+                &HardwareInfo::default(),
+                45_000,
+                Some(22_000),
+                1_000,
+            )
+            .unwrap();
+        assert_eq!(proposal.action, "Decrease");
+        assert_eq!(proposal.target_stapm_mw, 19_500);
+        // Before record_outcome, no decision is committed and target stays unset.
+        assert!(engine.recent_decisions.is_empty());
+
+        // Simulate firmware failure -> target remains unset, failure logged with cooldown.
+        engine.record_outcome(1_000, Some(22_000), proposal.clone(), false);
+        assert_eq!(engine.recent_decisions.len(), 1);
+        assert!(engine.recent_decisions[0].action.contains("failed"));
+        assert!(
+            engine
+                .propose(
+                    &cfg,
+                    &sample(90.),
+                    &PowerState::default(),
+                    &HardwareInfo::default(),
+                    45_000,
+                    Some(22_000),
+                    2_000
+                )
+                .is_none()
+        );
+
+        // After cooldown, apply succeeds with firmware clamping to 20_000 mW.
+        let p2 = engine
+            .propose(
+                &cfg,
+                &sample(90.),
+                &PowerState::default(),
+                &HardwareInfo::default(),
+                45_000,
+                Some(22_000),
+                12_000,
+            )
+            .unwrap();
+        engine.record_outcome(12_000, Some(20_000), p2, true);
+        assert_eq!(engine.recent_decisions.back().unwrap().target_stapm_mw, 20_000);
     }
 }

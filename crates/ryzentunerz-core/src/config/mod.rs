@@ -1,4 +1,4 @@
-use ryzentunerz_common::{AdaptiveConfig, RyzenTunerzConfig};
+use ryzentunerz_common::{AdaptiveConfig, MIN_POWER_LIMIT_MW, RyzenTunerzConfig};
 use std::{
     env, fs,
     io::{self, Write},
@@ -180,8 +180,8 @@ pub(crate) fn normalize_adaptive(c: &mut AdaptiveConfig) {
     )
     .clamp(0., 100.);
     c.dgpu_cpu_cap_ratio = finite(c.dgpu_cpu_cap_ratio, defaults.dgpu_cpu_cap_ratio).clamp(0.1, 1.);
-    c.max_stapm_mw = c.max_stapm_mw.clamp(5_000, 120_000);
-    c.min_stapm_mw = c.min_stapm_mw.clamp(5_000, c.max_stapm_mw);
+    c.max_stapm_mw = c.max_stapm_mw.clamp(MIN_POWER_LIMIT_MW, 120_000);
+    c.min_stapm_mw = c.min_stapm_mw.clamp(MIN_POWER_LIMIT_MW, c.max_stapm_mw);
     c.step_mw = c.step_mw.clamp(1, 10_000);
 }
 

@@ -43,9 +43,24 @@ fn parameter<T: egui::emath::Numeric>(
     ui.end_row();
 }
 
+fn valid_power_hierarchy(t: &TuningParams) -> bool {
+    let mut prev = 0;
+    for v in [t.stapm_limit_mw, t.slow_limit_mw, t.fast_limit_mw]
+        .into_iter()
+        .flatten()
+    {
+        if v < prev {
+            return false;
+        }
+        prev = v;
+    }
+    true
+}
+
 fn can_apply(t: &TuningParams, s: &CoreStatusSnapshot) -> bool {
     let consent = &s.config.consent;
-    (t.igpu_clock_mhz.is_none() || (s.capabilities.igpu_clock && consent.igpu_clock_accepted))
+    valid_power_hierarchy(t)
+        && (t.igpu_clock_mhz.is_none() || (s.capabilities.igpu_clock && consent.igpu_clock_accepted))
         && (t.co_all_core.is_none()
             || (s.capabilities.curve_optimizer_all_core && consent.curve_optimizer_accepted))
 }
@@ -220,7 +235,7 @@ impl Workspace {
                             ui,
                             "STAPM limit (mW)",
                             &mut t.stapm_limit_mw,
-                            1000..=max,
+                            MIN_POWER_LIMIT_MW..=max,
                             15000,
                             active && c.stapm_limit,
                         );
@@ -228,7 +243,7 @@ impl Workspace {
                             ui,
                             "Fast PPT (mW)",
                             &mut t.fast_limit_mw,
-                            1000..=ppt,
+                            MIN_POWER_LIMIT_MW..=ppt,
                             25000,
                             active && c.fast_limit,
                         );
@@ -236,7 +251,7 @@ impl Workspace {
                             ui,
                             "Slow PPT (mW)",
                             &mut t.slow_limit_mw,
-                            1000..=ppt,
+                            MIN_POWER_LIMIT_MW..=ppt,
                             20000,
                             active && c.slow_limit,
                         );
@@ -244,7 +259,7 @@ impl Workspace {
                             ui,
                             "Tctl temperature (°C)",
                             &mut t.tctl_temp_c,
-                            40..=105,
+                            MIN_TCTL_TEMP_C..=MAX_TCTL_TEMP_C,
                             80,
                             active && c.tctl_temp,
                         );
@@ -252,7 +267,7 @@ impl Workspace {
                             ui,
                             "STAPM time (s)",
                             &mut t.stapm_time_s,
-                            1..=3600,
+                            MIN_TIME_CONSTANT_S..=MAX_TIME_CONSTANT_S,
                             100,
                             active && c.stapm_time,
                         );
@@ -260,7 +275,7 @@ impl Workspace {
                             ui,
                             "Slow time (s)",
                             &mut t.slow_time_s,
-                            1..=3600,
+                            MIN_TIME_CONSTANT_S..=MAX_TIME_CONSTANT_S,
                             10,
                             active && c.slow_time,
                         );
@@ -268,7 +283,7 @@ impl Workspace {
                             ui,
                             "iGPU clock (MHz)",
                             &mut t.igpu_clock_mhz,
-                            100..=3500,
+                            MIN_IGPU_CLOCK_MHZ..=MAX_IGPU_CLOCK_MHZ,
                             1000,
                             active && c.igpu_clock && consent.igpu_clock_accepted,
                         );
@@ -276,7 +291,7 @@ impl Workspace {
                             ui,
                             "Curve Optimizer all-core (steps)",
                             &mut t.co_all_core,
-                            -30..=30,
+                            MIN_CO_ALL_CORE..=MAX_CO_ALL_CORE,
                             0,
                             active
                                 && c.curve_optimizer_all_core
@@ -382,12 +397,19 @@ impl Workspace {
                         windows_fields(ui, w, c);
                     });
                 }
+                if !valid_power_hierarchy(&profile.tuning) {
+                    ui.colored_label(
+                        colors(ui).warning,
+                        "Power limits must satisfy STAPM <= Slow PPT <= Fast PPT.",
+                    );
+                }
                 if editing || original != profile {
                     ui.horizontal_wrapped(|ui| {
                         if !profile.is_builtin
                             && ui
                                 .add_enabled_ui(
                                     !profile.name.trim().is_empty()
+                                        && valid_power_hierarchy(&profile.tuning)
                                         && valid_states(&profile.windows_power),
                                     |ui| primary(ui, "Save profile"),
                                 )
