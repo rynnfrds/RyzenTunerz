@@ -380,15 +380,86 @@ impl MockUiBackend {
                 c.ryzenadj_cli_path = ryzenadj_cli_path;
                 "Settings saved"
             }
-            SetOsdConfig { .. }
-            | ToggleOsd
-            | SetPowerAutomation { .. }
-            | SetHotkeyConfig { .. }
-            | SetWatchdogConfig { .. }
-            | ListRunningApps
-            | ExportFullConfigToml
-            | ImportFullConfigToml { .. } => {
-                return Err("Not yet implemented in mock".into());
+            SetOsdConfig { config } => {
+                s.osd_status.active = config.enabled;
+                c.osd = config;
+                "Overlay settings saved"
+            }
+            ToggleOsd => {
+                c.osd.enabled = !c.osd.enabled;
+                s.osd_status.active = c.osd.enabled;
+                if c.osd.enabled {
+                    "Overlay enabled"
+                } else {
+                    "Overlay disabled"
+                }
+            }
+            SetPowerAutomation { config } => {
+                c.power_automation = config;
+                "Power switching settings saved"
+            }
+            SetHotkeyConfig { config } => {
+                c.hotkeys = config;
+                "Shortcut settings saved"
+            }
+            SetWatchdogConfig { config } => {
+                c.watchdog = config;
+                "Limit guard settings saved"
+            }
+            ListRunningApps => {
+                let apps = [
+                    (
+                        1024,
+                        "Cyberpunk2077.exe",
+                        r"C:\Games\Cyberpunk 2077\bin\x64\Cyberpunk2077.exe",
+                        "Cyberpunk 2077",
+                    ),
+                    (
+                        2180,
+                        "chrome.exe",
+                        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                        "Google Chrome",
+                    ),
+                    (
+                        3504,
+                        "blender.exe",
+                        r"C:\Program Files\Blender Foundation\Blender\blender.exe",
+                        "Blender",
+                    ),
+                ]
+                .into_iter()
+                .map(|(pid, exe_name, full_path, window_title)| RunningAppInfo {
+                    pid,
+                    exe_name: exe_name.into(),
+                    full_path: full_path.into(),
+                    window_title: window_title.into(),
+                })
+                .collect();
+                return Ok(IpcResponse::RunningApps { apps });
+            }
+            ExportFullConfigToml => {
+                let reply = IpcResponse::ExportedConfigToml {
+                    toml_content: toml::to_string_pretty(c).map_err(|e| e.to_string())?,
+                };
+                if encode_json_line(&reply).map_err(|e| e.to_string())?.len() > MAX_IPC_FRAME_BYTES
+                {
+                    return Err("The full backup is too large to export.".into());
+                }
+                return Ok(reply);
+            }
+            ImportFullConfigToml { toml_content } => {
+                let mut imported: RyzenTunerzConfig =
+                    toml::from_str(&toml_content).map_err(|e| e.to_string())?;
+                imported.oem_snapshot.clone_from(&c.oem_snapshot);
+                imported.consent.clone_from(&c.consent);
+                s.active_profile_id.clone_from(&imported.active_profile_id);
+                s.effective_profile_id
+                    .clone_from(&imported.active_profile_id);
+                s.osd_status.active = imported.osd.enabled;
+                s.adaptive_state.active = imported.adaptive.enabled;
+                s.adaptive_state.current_interval_ms = imported.adaptive.base_interval_ms;
+                *c = imported;
+                "Full backup restored"
             }
             Shutdown => {
                 self.stopped = true;

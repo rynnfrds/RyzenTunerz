@@ -1,5 +1,21 @@
 use super::*;
 
+#[derive(Default)]
+pub(super) struct RunningAppPicker {
+    pub(super) apps: Vec<RunningAppInfo>,
+    pub(super) loading: bool,
+    pub(super) error: Option<String>,
+    search: String,
+}
+
+impl RunningAppPicker {
+    fn matches(app: &RunningAppInfo, query: &str) -> bool {
+        [&app.window_title, &app.exe_name, &app.full_path]
+            .into_iter()
+            .any(|text| text.to_lowercase().contains(query))
+    }
+}
+
 impl Workspace {
     pub(super) fn rules(&mut self, ui: &mut Ui, s: &CoreStatusSnapshot) {
         panel(ui, "Active app override", |ui| {
@@ -120,8 +136,8 @@ impl Workspace {
                     "App file",
                     "Executable Pattern: Target .exe filename (e.g. game.exe) or full executable path watched via foreground window events (no process injection).",
                 );
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut rule.exe_pattern).desired_width(320.0));
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut rule.exe_pattern).desired_width(240.0));
                     if ui.button("Browse...").clicked()
                         && let Some(path) = self.file(Dialog::Executable)
                     {
@@ -135,6 +151,17 @@ impl Workspace {
                                 .into_owned();
                         }
                     }
+                    if ui.button("Pick running app...").clicked() {
+                        self.running_picker = Some(RunningAppPicker {
+                            loading: true,
+                            ..Default::default()
+                        });
+                        self.queue(IpcRequest::ListRunningApps);
+                    }
+                    info_tip(
+                        ui,
+                        "Running Window List: Inspects visible application windows via Win32 EnumWindows (zero process injection).",
+                    );
                 });
                 ui.end_row();
                 label_with_tip(
@@ -200,6 +227,97 @@ impl Workspace {
         });
         if !cancel {
             self.rule = Some(rule);
+        }
+    }
+
+    pub(super) fn pick_running_app(&mut self, ui: &Ui) {
+        let (Some(picker), Some(rule)) = (&mut self.running_picker, &mut self.rule) else {
+            return;
+        };
+        let mut selected = None;
+        let modal = egui::Modal::new(ui.make_persistent_id("running apps")).show(ui.ctx(), |ui| {
+            ui.set_width(420.0);
+            ui.heading("Running apps");
+            let refresh = ui
+                .horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut picker.search)
+                            .desired_width(220.0)
+                            .hint_text("Search running apps"),
+                    );
+                    let refresh = ui
+                        .add_enabled(!picker.loading, egui::Button::new("Refresh"))
+                        .clicked();
+                    if ui.button("Cancel").clicked() {
+                        ui.close();
+                    }
+                    refresh
+                })
+                .inner;
+            if picker.loading {
+                ui.spinner();
+            }
+            if let Some(error) = &picker.error {
+                ui.colored_label(colors(ui).error, error);
+            }
+            let query = picker.search.trim().to_lowercase();
+            egui::ScrollArea::vertical()
+                .max_height(300.0)
+                .show(ui, |ui| {
+                    let mut found = false;
+                    for app in picker
+                        .apps
+                        .iter()
+                        .filter(|app| RunningAppPicker::matches(app, &query))
+                    {
+                        found = true;
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(!picker.loading, egui::Button::new("Select"))
+                                .clicked()
+                            {
+                                selected = Some(app.clone());
+                            }
+                            ui.vertical(|ui| {
+                                ui.add(egui::Label::new(&app.window_title).truncate());
+                                ui.add(
+                                    egui::Label::new(RichText::new(&app.exe_name).weak())
+                                        .truncate(),
+                                );
+                            });
+                        });
+                        ui.separator();
+                    }
+                    if !found && !picker.loading && picker.error.is_none() {
+                        ui.weak("No matching running apps.");
+                    }
+                });
+            refresh
+        });
+        if let Some(app) = selected {
+            rule.exe_pattern = if rule.match_full_path {
+                app.full_path
+            } else {
+                app.exe_name.clone()
+            };
+            if rule.name.trim().is_empty() {
+                rule.name = if app.window_title.trim().is_empty() {
+                    std::path::Path::new(&app.exe_name)
+                        .file_stem()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned()
+                } else {
+                    app.window_title
+                };
+            }
+            self.running_picker = None;
+        } else if modal.should_close() {
+            self.running_picker = None;
+        } else if modal.inner {
+            picker.loading = true;
+            picker.error = None;
+            self.queue(IpcRequest::ListRunningApps);
         }
     }
 }

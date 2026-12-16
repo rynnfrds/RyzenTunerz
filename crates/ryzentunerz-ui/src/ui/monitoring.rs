@@ -49,7 +49,7 @@ const METRICS: [(&str, &str, &str, Reading); 4] = [
     ),
 ];
 
-pub fn show(ui: &mut Ui, s: &CoreStatusSnapshot, history: &VecDeque<TelemetrySnapshot>) {
+fn sparklines(ui: &mut Ui, s: &CoreStatusSnapshot, history: &VecDeque<TelemetrySnapshot>) {
     let source = match s.telemetry.as_ref().map(|t| t.source) {
         Some(TelemetrySource::Mock) => "Mock Mode",
         Some(TelemetrySource::PmTableAndWin32) => "Hardware sensors + Windows",
@@ -104,6 +104,9 @@ pub fn show(ui: &mut Ui, s: &CoreStatusSnapshot, history: &VecDeque<TelemetrySna
             }
         });
     }
+}
+
+fn events(ui: &mut Ui, s: &CoreStatusSnapshot) {
     panel(ui, "Hardware & safety events", |ui| {
         if s.recent_events.is_empty() {
             ui.weak("No events recorded.");
@@ -136,6 +139,94 @@ pub fn show(ui: &mut Ui, s: &CoreStatusSnapshot, history: &VecDeque<TelemetrySna
                 }
             });
     });
+}
+
+impl Workspace {
+    pub(super) fn monitoring(&mut self, ui: &mut Ui, s: &CoreStatusSnapshot) {
+        sparklines(ui, s, &self.history);
+        self.overlay(ui, s);
+        events(ui, s);
+    }
+
+    fn overlay(&mut self, ui: &mut Ui, s: &CoreStatusSnapshot) {
+        let current = &s.config.osd;
+        let mut config = self.osd.take().unwrap_or_else(|| current.clone());
+        panel_with_tip(
+            ui,
+            "On-screen display (OSD)",
+            "Zero-Injection Native OSD: Minimalist Win32 click-through layered overlay powered by Windows ETW FPS events without game DLL injection.",
+            |ui| {
+                let c = colors(ui);
+                ui.horizontal_wrapped(|ui| {
+                    if s.osd_status.active {
+                        status(ui, "Active", c.ok);
+                    } else {
+                        status(ui, "Off", c.muted);
+                    }
+                    if let Some(note) = &s.osd_status.etw_note {
+                        weak_with_tip(ui, "Frame rate capture details", note);
+                    }
+                });
+                ui.checkbox(&mut config.enabled, "Show overlay on screen");
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Corner");
+                    egui::ComboBox::from_id_salt("osd corner")
+                        .selected_text(config.corner.display_name())
+                        .show_ui(ui, |ui| {
+                            for corner in [
+                                OsdCorner::TopLeft,
+                                OsdCorner::TopRight,
+                                OsdCorner::BottomLeft,
+                                OsdCorner::BottomRight,
+                            ] {
+                                ui.selectable_value(
+                                    &mut config.corner,
+                                    corner,
+                                    corner.display_name(),
+                                );
+                            }
+                        });
+                    ui.label("Opacity");
+                    ui.add(
+                        egui::Slider::new(&mut config.opacity_percent, 30..=100)
+                            .clamping(egui::SliderClamping::Edits)
+                            .suffix(" %"),
+                    );
+                });
+                interval_picker(
+                    ui,
+                    "Refresh interval",
+                    &mut config.refresh_ms,
+                    &[250, 500, 1000, 2000],
+                    "ms",
+                );
+                ui.columns(2, |cols| {
+                    cols[0].checkbox(&mut config.show_fps, "Frame rate (FPS)");
+                    cols[0].checkbox(&mut config.show_frametime, "Frame time & 1% low");
+                    cols[0].checkbox(&mut config.show_cpu_temp, "CPU temp");
+                    cols[0].checkbox(&mut config.show_power, "Power draw");
+                    cols[1].checkbox(&mut config.show_cpu_clock, "CPU speed");
+                    cols[1].checkbox(&mut config.show_cpu_usage, "CPU usage");
+                    cols[1].checkbox(&mut config.show_profile, "Active profile");
+                    cols[1].checkbox(&mut config.show_power_source, "Power source");
+                });
+                let dirty = config != *current;
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_enabled_ui(dirty, |ui| {
+                        if primary(ui, "Apply overlay") {
+                            self.queue(IpcRequest::SetOsdConfig {
+                                config: config.clone(),
+                            });
+                        }
+                        if ui.button("Reset").clicked() {
+                            config.clone_from(current);
+                        }
+                    });
+                });
+            },
+        );
+        self.osd = (config != *current).then_some(config);
+    }
 }
 
 #[cfg(test)]

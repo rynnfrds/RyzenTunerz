@@ -125,6 +125,104 @@ fn tab_reaches_sidebar_and_enter_navigates() {
 }
 
 #[test]
+fn shutdown_response_closes_the_viewport() {
+    let ctx = egui::Context::default();
+    let mut app = App {
+        client: Client::with_test_response(IpcResponse::Shutdown),
+        endpoint: PIPE_NAME.into(),
+        screen: Workspace::default(),
+        snapshot: Some(demo()),
+        error: None,
+        pending: None,
+        theme: ThemeMode::Dark,
+    };
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| app.receive(ui.ctx()));
+    output.textures_delta.clear();
+    assert!(
+        output.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&egui::ViewportCommand::Close)
+    );
+    assert!(app.error.is_none());
+}
+
+#[test]
+fn running_app_picker_and_restart_banner_fit_the_minimum_viewport() {
+    let ctx = egui::Context::default();
+    install_fonts(&ctx);
+    let mut snapshot = demo();
+    snapshot.is_mock = false;
+    snapshot.backend.kind = BackendKind::PowerOnly;
+    snapshot.security.is_elevated = false;
+    let mut app = App {
+        client: Client::with_test_response(IpcResponse::RunningApps {
+            apps: vec![RunningAppInfo {
+                pid: 42,
+                exe_name: format!("{}.exe", "VeryLongExecutableName".repeat(25)),
+                full_path: r"C:\Games\test.exe".into(),
+                window_title: "A long window title ".repeat(80),
+            }],
+        }),
+        endpoint: PIPE_NAME.into(),
+        screen: Workspace {
+            page: Page::Rules,
+            rule: Some(AppRule::default()),
+            running_picker: Some(app_profiles::RunningAppPicker::default()),
+            ..Default::default()
+        },
+        snapshot: Some(snapshot.clone()),
+        error: None,
+        pending: Some(IpcRequest::ListRunningApps),
+        theme: ThemeMode::Dark,
+    };
+    app.receive(&ctx);
+    assert!(app.pending.is_none());
+    assert_eq!(app.screen.running_picker.as_ref().unwrap().apps.len(), 1);
+    let mut texts = Vec::new();
+    for pass in 0..3 {
+        let output = frame(&ctx, &mut app.screen, &snapshot, None);
+        assert!(app.screen.request.is_none());
+        if pass == 2 {
+            for shape in output.shapes {
+                if let egui::Shape::Text(text) = shape.shape {
+                    assert!(
+                        text.pos.x + text.galley.size().x <= 920.0,
+                        "{}",
+                        text.galley.text()
+                    );
+                    texts.push(text.galley.text().to_owned());
+                }
+            }
+        }
+    }
+    assert!(texts.iter().any(|t| t == "Restart as Administrator"));
+    assert!(texts.iter().any(|t| t == "Running apps"));
+    assert!(texts.iter().any(|t| t == "Select"));
+
+    let _ = frame(&ctx, &mut app.screen, &snapshot, Some(egui::Key::Escape));
+    assert!(app.screen.running_picker.is_none());
+    assert!(app.screen.request.is_none());
+}
+
+#[test]
+fn ui_source_contains_no_em_dashes() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut dirs = vec![src];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                dirs.push(path);
+            } else {
+                let content = std::fs::read_to_string(&path).unwrap();
+                assert!(!content.contains('\u{2014}'), "{}", path.display());
+            }
+        }
+    }
+}
+
+#[test]
 fn overview_labels_virtual_integrated_and_discrete_gpus_distinctly() {
     let ctx = egui::Context::default();
     let mut snapshot = demo();

@@ -77,10 +77,16 @@ const PAGES: [(Page, &str); 6] = [
 struct Workspace {
     page: Page,
     selected: String,
+    select_active_on_status: bool,
     profile: Option<Profile>,
     processor: [Option<WindowsPowerConfig>; 2],
     adaptive: Option<AdaptiveConfig>,
+    osd: Option<OsdConfig>,
+    power_automation: Option<PowerAutomationConfig>,
+    hotkeys: Option<HotkeyConfig>,
+    watchdog: Option<WatchdogConfig>,
     rule: Option<AppRule>,
+    running_picker: Option<app_profiles::RunningAppPicker>,
     paths: Option<[String; 2]>,
     history: VecDeque<TelemetrySnapshot>,
     confirmation: Option<(&'static str, &'static str, IpcRequest)>,
@@ -104,7 +110,7 @@ impl Workspace {
     }
 
     fn confirmed(&mut self, ui: &Ui) {
-        let Some((title, message, req)) = self.confirmation.as_ref() else {
+        let Some((title, message, _)) = self.confirmation.as_ref() else {
             return;
         };
         let modal = egui::Modal::new(ui.make_persistent_id("confirmation")).show(ui.ctx(), |ui| {
@@ -120,8 +126,7 @@ impl Workspace {
             .inner
         });
         if modal.inner {
-            self.request = Some(req.clone());
-            self.confirmation = None;
+            self.request = self.confirmation.take().map(|(_, _, request)| request);
         } else if modal.should_close() {
             self.confirmation = None;
         }
@@ -145,6 +150,23 @@ impl Workspace {
                 }
             }
             IpcRequest::SetAdaptiveConfig { .. } => self.adaptive = None,
+            IpcRequest::SetOsdConfig { .. } => self.osd = None,
+            IpcRequest::SetPowerAutomation { .. } => self.power_automation = None,
+            IpcRequest::SetHotkeyConfig { .. } => self.hotkeys = None,
+            IpcRequest::SetWatchdogConfig { .. } => self.watchdog = None,
+            IpcRequest::ImportFullConfigToml { .. } => {
+                self.select_active_on_status = true;
+                self.profile = None;
+                self.processor = [None, None];
+                self.adaptive = None;
+                self.osd = None;
+                self.power_automation = None;
+                self.hotkeys = None;
+                self.watchdog = None;
+                self.rule = None;
+                self.running_picker = None;
+                self.paths = None;
+            }
             IpcRequest::SetProcessorPowerSettings { ac, .. } => {
                 self.processor[usize::from(!ac)] = None
             }
@@ -209,6 +231,21 @@ impl Workspace {
                 ui.separator();
                 if s.is_mock {
                     ui.weak("Demo only. Changes stay in memory.");
+                } else if !s.security.is_elevated {
+                    ui.horizontal_wrapped(|ui| {
+                        let restart = ui.button("Restart as Administrator").clicked();
+                        info_tip(
+                            ui,
+                            "UAC Elevation: Restarts the background core as Administrator for AMD SMU hardware tuning and live ETW FPS capture.",
+                        );
+                        ui.weak("Unlock hardware tuning and live frame rate.");
+                        if restart {
+                            match crate::elevation::restart_core_as_admin() {
+                                Ok(()) => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close),
+                                Err(e) => self.notice = Some((true, e)),
+                            }
+                        }
+                    });
                 }
                 if s.backend.kind == BackendKind::PowerOnly {
                     ui.colored_label(
@@ -224,7 +261,7 @@ impl Workspace {
                 }
                 if let Some((error, msg)) = &self.notice {
                     let dismiss = ui
-                        .horizontal(|ui| {
+                        .horizontal_wrapped(|ui| {
                             let dismiss = ui.small_button("Dismiss").clicked();
                             ui.colored_label(if *error { c.error } else { c.ok }, msg);
                             dismiss
@@ -243,13 +280,14 @@ impl Workspace {
                             Page::Tuning => self.tuning(ui, s),
                             Page::Adaptive => self.adaptive(ui, s),
                             Page::Rules => self.rules(ui, s),
-                            Page::Monitoring => monitoring::show(ui, s, &self.history),
+                            Page::Monitoring => self.monitoring(ui, s),
                             Page::Settings => self.settings(ui, s),
                         }
                         ui.add_space(12.0);
                     });
             });
         self.confirmed(ui);
+        self.pick_running_app(ui);
     }
 }
 
@@ -260,6 +298,19 @@ fn profile_name<'a>(s: &'a CoreStatusSnapshot, id: &'a str) -> &'a str {
         .find(|p| p.id == id)
         .map(|p| p.name.as_str())
         .unwrap_or(if id.is_empty() { "Unavailable" } else { id })
+}
+
+fn interval_picker(ui: &mut Ui, label: &str, current: &mut u32, options: &[u32], unit: &str) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(label);
+        egui::ComboBox::from_id_salt(label)
+            .selected_text(format!("{current} {unit}"))
+            .show_ui(ui, |ui| {
+                for &interval in options {
+                    ui.selectable_value(current, interval, format!("{interval} {unit}"));
+                }
+            });
+    });
 }
 
 struct App {
@@ -301,7 +352,9 @@ impl App {
                     if let Some(t) = &s.telemetry {
                         monitoring::record(&mut self.screen.history, t);
                     }
-                    if self.screen.selected.is_empty() {
+                    if std::mem::take(&mut self.screen.select_active_on_status) {
+                        self.screen.selected.clone_from(&s.active_profile_id);
+                    } else if self.screen.selected.is_empty() {
                         self.screen.selected = s
                             .config
                             .profiles
@@ -330,6 +383,12 @@ impl App {
                     self.screen.notice = Some((false, message));
                 }
                 Ok(IpcResponse::Error { code, message }) => {
+                    if matches!(self.pending, Some(IpcRequest::ListRunningApps))
+                        && let Some(picker) = &mut self.screen.running_picker
+                    {
+                        picker.loading = false;
+                        picker.error = Some(message.clone());
+                    }
                     self.pending = None;
                     self.screen.notice = Some((true, format!("{code}   /   {message}")));
                 }
@@ -342,11 +401,27 @@ impl App {
                         });
                     }
                 }
-                Ok(
-                    IpcResponse::RunningApps { .. }
-                    | IpcResponse::ExportedConfigToml { .. }
-                    | IpcResponse::Shutdown,
-                ) => {}
+                Ok(IpcResponse::RunningApps { apps }) => {
+                    self.pending = None;
+                    if let Some(picker) = &mut self.screen.running_picker {
+                        picker.apps = apps;
+                        picker.loading = false;
+                        picker.error = None;
+                    }
+                }
+                Ok(IpcResponse::ExportedConfigToml { toml_content }) => {
+                    self.pending = None;
+                    if let Some(path) = self.screen.file(Dialog::ExportConfig) {
+                        self.screen.notice = Some(match std::fs::write(path, toml_content) {
+                            Ok(()) => (false, "Full backup exported".into()),
+                            Err(e) => (true, format!("Could not write the backup ({e}).")),
+                        });
+                    }
+                }
+                Ok(IpcResponse::Shutdown) => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
+                }
             }
         }
     }

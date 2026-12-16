@@ -7,7 +7,10 @@ use std::{
 use windows_sys::Win32::{
     Foundation::ERROR_PIPE_CONNECTED,
     Storage::FileSystem::{FlushFileBuffers, PIPE_ACCESS_DUPLEX},
-    System::Pipes::{DisconnectNamedPipe, PIPE_REJECT_REMOTE_CLIENTS},
+    System::{
+        Pipes::{DisconnectNamedPipe, PIPE_REJECT_REMOTE_CLIENTS},
+        Threading::SetEvent,
+    },
 };
 
 #[link(name = "kernel32")]
@@ -23,14 +26,20 @@ unsafe extern "system" {
         security: *const c_void,
     ) -> HANDLE;
     fn ConnectNamedPipe(pipe: HANDLE, overlapped: *mut c_void) -> i32;
+    fn CreateEventW(
+        security: *const c_void,
+        manual_reset: i32,
+        initial_state: i32,
+        name: *const u16,
+    ) -> HANDLE;
 }
 
-#[test]
-fn pipe_worker_reads_chunked_status_and_unsubscribes_on_drop() {
-    let endpoint = format!(r"\\.\pipe\RyzenTunerzUiTest-{}", std::process::id());
-    let name = pipe_name(&endpoint);
+fn test_pipe(
+    endpoint: &str,
+    close_after_status: bool,
+) -> (Receiver<Option<IpcRequest>>, thread::JoinHandle<()>) {
+    let name = pipe_name(endpoint);
     let (tx, rx) = mpsc::channel();
-    let timeout = Duration::from_secs(5);
     let worker = thread::spawn(move || {
         // SAFETY: a private local pipe with a NUL-terminated name and default security.
         let handle = unsafe {
@@ -63,6 +72,7 @@ fn pipe_worker_reads_chunked_status_and_unsubscribes_on_drop() {
             assert!(line.ends_with('\n'));
             let req: IpcRequest = decode_json_line(&line).unwrap();
             let stop = matches!(req, IpcRequest::SetTelemetrySubscription { active: false });
+            let status = matches!(req, IpcRequest::GetStatus { .. });
             let mut reply = mock.handle(req.clone());
             if let IpcResponse::Status(s) = &mut reply {
                 s.version = "test".repeat(5000);
@@ -75,11 +85,19 @@ fn pipe_worker_reads_chunked_status_and_unsubscribes_on_drop() {
                 DisconnectNamedPipe(handle);
             }
             tx.send(Some(req)).unwrap();
-            if stop {
+            if stop || (status && close_after_status) {
                 break;
             }
         }
     });
+    (rx, worker)
+}
+
+#[test]
+fn pipe_worker_reads_chunked_status_and_unsubscribes_on_drop() {
+    let endpoint = format!(r"\\.\pipe\RyzenTunerzUiTest-{}", std::process::id());
+    let (rx, worker) = test_pipe(&endpoint, false);
+    let timeout = Duration::from_secs(5);
     assert_eq!(rx.recv_timeout(timeout).unwrap(), None);
     let client = Client::connect_to(egui::Context::default(), Connect::Live, endpoint);
     let reply = client.replies.recv_timeout(timeout).unwrap().unwrap();
@@ -100,5 +118,35 @@ fn pipe_worker_reads_chunked_status_and_unsubscribes_on_drop() {
             break;
         }
     }
+    worker.join().unwrap();
+}
+
+#[test]
+fn pipe_worker_publishes_shutdown_when_the_core_signals_its_event() {
+    let endpoint = format!(r"\\.\pipe\RyzenTunerzUiShutdownTest-{}", std::process::id());
+    let name = pipe_name(&shutdown_event_name(&endpoint));
+    // SAFETY: the uniquely named test event uses default security and the name is NUL-terminated.
+    let handle = unsafe { CreateEventW(null(), 1, 0, name.as_ptr()) };
+    assert!(!handle.is_null());
+    let event = ShutdownEvent(handle);
+    let (rx, worker) = test_pipe(&endpoint, true);
+    let timeout = Duration::from_secs(5);
+    assert_eq!(rx.recv_timeout(timeout).unwrap(), None);
+    let client = Client::connect_to(egui::Context::default(), Connect::Live, endpoint);
+    assert!(matches!(
+        rx.recv_timeout(timeout).unwrap(),
+        Some(IpcRequest::SetTelemetrySubscription { active: true })
+    ));
+    assert!(matches!(
+        client.replies.recv_timeout(timeout).unwrap(),
+        Ok(IpcResponse::Status(_))
+    ));
+    // SAFETY: the test retains ownership of a live manual-reset event.
+    assert_ne!(unsafe { SetEvent(event.0) }, 0);
+    assert!(matches!(
+        client.replies.recv_timeout(timeout).unwrap(),
+        Ok(IpcResponse::Shutdown)
+    ));
+    client.stopped.recv_timeout(timeout).unwrap();
     worker.join().unwrap();
 }

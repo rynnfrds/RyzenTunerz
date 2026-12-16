@@ -1,4 +1,5 @@
 use super::*;
+use std::{io::Read, path::Path};
 
 fn update(c: &RyzenTunerzConfig) -> IpcRequest {
     IpcRequest::UpdateSettings {
@@ -14,6 +15,52 @@ fn update(c: &RyzenTunerzConfig) -> IpcRequest {
 fn path_value(text: &str) -> Option<String> {
     let trimmed = text.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn read_full_backup(path: &Path) -> Result<IpcRequest, String> {
+    let file =
+        std::fs::File::open(path).map_err(|e| format!("Could not open the backup ({e})."))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_IPC_FRAME_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Could not read the backup ({e})."))?;
+    let too_large = "The backup is too large to restore.";
+    if bytes.len() > MAX_IPC_FRAME_BYTES {
+        return Err(too_large.into());
+    }
+    let toml_content =
+        String::from_utf8(bytes).map_err(|_| "The backup must be a UTF-8 TOML file.")?;
+    let request = IpcRequest::ImportFullConfigToml { toml_content };
+    let frame = encode_json_line(&request).map_err(|e| e.to_string())?;
+    if frame.len() > MAX_IPC_FRAME_BYTES {
+        return Err(too_large.into());
+    }
+    Ok(request)
+}
+
+fn power_profile_picker(
+    ui: &mut Ui,
+    s: &CoreStatusSnapshot,
+    label: &str,
+    selected: &mut Option<String>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(label);
+        let name = selected
+            .as_deref()
+            .map(|id| profile_name(s, id))
+            .unwrap_or("Keep current profile");
+        egui::ComboBox::from_id_salt(label)
+            .width(200.0)
+            .truncate()
+            .selected_text(name)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(selected, None, "Keep current profile");
+                for p in &s.config.profiles {
+                    ui.selectable_value(selected, Some(p.id.clone()), &p.name);
+                }
+            });
+    });
 }
 
 impl Workspace {
@@ -103,6 +150,10 @@ impl Workspace {
             }
             self.paths = (paths != current).then_some(paths);
         });
+        self.power_switching(ui, s);
+        self.shortcuts(ui, &s.config.hotkeys);
+        self.limit_guard(ui, &s.config.watchdog);
+        self.backup_restore(ui);
         panel(ui, "System & hardware support", |ui| {
             let sec = &s.security;
             if s.is_mock {
@@ -375,5 +426,159 @@ impl Workspace {
                 }
             });
         });
+    }
+
+    fn power_switching(&mut self, ui: &mut Ui, s: &CoreStatusSnapshot) {
+        let current = &s.config.power_automation;
+        let mut config = self
+            .power_automation
+            .take()
+            .unwrap_or_else(|| current.clone());
+        panel_with_tip(
+            ui,
+            "Power switching",
+            "Windows power notifications (WM_POWERBROADCAST): Choose profiles for plugged-in power, battery power, and low battery.",
+            |ui| {
+                ui.checkbox(
+                    &mut config.auto_switch_enabled,
+                    "Switch profile on plug/unplug",
+                );
+                power_profile_picker(ui, s, "Plugged-in profile", &mut config.ac_profile_id);
+                power_profile_picker(ui, s, "Battery profile", &mut config.dc_profile_id);
+                ui.checkbox(
+                    &mut config.low_battery_enabled,
+                    "Switch profile on low battery",
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Low battery threshold");
+                    ui.add(
+                        egui::Slider::new(&mut config.low_battery_threshold_percent, 5..=50)
+                            .clamping(egui::SliderClamping::Edits)
+                            .suffix(" %"),
+                    );
+                });
+                power_profile_picker(
+                    ui,
+                    s,
+                    "Low battery profile",
+                    &mut config.low_battery_profile_id,
+                );
+                if ui
+                    .add_enabled_ui(config != *current, |ui| primary(ui, "Save power switching"))
+                    .inner
+                {
+                    self.queue(IpcRequest::SetPowerAutomation {
+                        config: config.clone(),
+                    });
+                }
+            },
+        );
+        self.power_automation = (config != *current).then_some(config);
+    }
+
+    fn shortcuts(&mut self, ui: &mut Ui, current: &HotkeyConfig) {
+        let mut config = self.hotkeys.take().unwrap_or_else(|| current.clone());
+        panel_with_tip(
+            ui,
+            "Shortcuts & notifications",
+            "Global shortcuts use Windows RegisterHotKey. Leave a shortcut blank to turn it off.",
+            |ui| {
+                ui.checkbox(&mut config.enabled, "Enable global shortcuts");
+                ui.checkbox(
+                    &mut config.tray_notifications_enabled,
+                    "Show tray notifications",
+                );
+                egui::Grid::new("shortcuts")
+                    .spacing([16.0, 4.0])
+                    .show(ui, |ui| {
+                        for (label, value, hint) in [
+                            ("Eco", &mut config.profile_eco, "Ctrl+Alt+1"),
+                            ("Balanced", &mut config.profile_balanced, "Ctrl+Alt+2"),
+                            ("Performance", &mut config.profile_performance, "Ctrl+Alt+3"),
+                            ("Gaming", &mut config.profile_gaming, "Ctrl+Alt+4"),
+                            ("Adaptive mode", &mut config.toggle_adaptive, "Ctrl+Alt+A"),
+                            ("Screen overlay", &mut config.toggle_osd, "Ctrl+Alt+O"),
+                        ] {
+                            ui.label(label);
+                            let mut text = value.clone().unwrap_or_default();
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut text)
+                                        .desired_width(140.0)
+                                        .hint_text(hint),
+                                )
+                                .changed()
+                            {
+                                *value = (!text.is_empty()).then_some(text);
+                            }
+                            ui.end_row();
+                        }
+                    });
+                if ui
+                    .add_enabled_ui(config != *current, |ui| primary(ui, "Save shortcuts"))
+                    .inner
+                {
+                    self.queue(IpcRequest::SetHotkeyConfig {
+                        config: config.clone(),
+                    });
+                }
+            },
+        );
+        self.hotkeys = (config != *current).then_some(config);
+    }
+
+    fn limit_guard(&mut self, ui: &mut Ui, current: &WatchdogConfig) {
+        let mut config = self.watchdog.take().unwrap_or_else(|| current.clone());
+        panel_with_tip(
+            ui,
+            "Limit guard",
+            "Anti-EC Reset Watchdog: Periodically checks whether laptop firmware has reset the active limits and reapplies them if needed.",
+            |ui| {
+                ui.checkbox(&mut config.enabled, "Reapply limits if laptop resets them");
+                interval_picker(
+                    ui,
+                    "Check interval",
+                    &mut config.interval_s,
+                    &[10, 30, 60, 120, 300],
+                    "s",
+                );
+                if ui
+                    .add_enabled_ui(config != *current, |ui| primary(ui, "Save limit guard"))
+                    .inner
+                {
+                    self.queue(IpcRequest::SetWatchdogConfig {
+                        config: config.clone(),
+                    });
+                }
+            },
+        );
+        self.watchdog = (config != *current).then_some(config);
+    }
+
+    fn backup_restore(&mut self, ui: &mut Ui) {
+        panel_with_tip(
+            ui,
+            "Backup & restore",
+            "Save your profiles, application rules, and settings as a TOML backup.",
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Export full backup...").clicked() {
+                        self.queue(IpcRequest::ExportFullConfigToml);
+                    }
+                    if ui.button("Import full backup...").clicked()
+                        && let Some(path) = self.file(Dialog::ImportConfig)
+                    {
+                        match read_full_backup(&path) {
+                            Ok(request) => self.confirmation = Some((
+                                "Restore full backup?",
+                                "Replace your profiles, application rules, and settings with this backup?",
+                                request,
+                            )),
+                            Err(e) => self.notice = Some((true, e)),
+                        }
+                    }
+                });
+            },
+        );
     }
 }

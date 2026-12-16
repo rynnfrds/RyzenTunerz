@@ -11,13 +11,18 @@ use std::{
 
 use ryzentunerz_common::{
     IpcRequest, IpcResponse, MAX_IPC_FRAME_BYTES, PIPE_NAME, decode_json_line, encode_json_line,
+    shutdown_event_name,
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE},
-    Storage::FileSystem::{OPEN_EXISTING, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT},
+    Foundation::{
+        CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    },
+    Storage::FileSystem::{
+        OPEN_EXISTING, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, SYNCHRONIZE,
+    },
     System::{
         Pipes::{PeekNamedPipe, WaitNamedPipeW},
-        Threading::CREATE_NO_WINDOW,
+        Threading::{CREATE_NO_WINDOW, OpenEventW, WaitForSingleObject},
     },
 };
 
@@ -64,6 +69,35 @@ impl Drop for Pipe {
         }
     }
 }
+
+struct ShutdownEvent(HANDLE);
+
+impl ShutdownEvent {
+    fn open(endpoint: &str) -> Option<Self> {
+        let name = pipe_name(&shutdown_event_name(endpoint));
+        // SAFETY: the name is NUL-terminated and valid for the duration of the call.
+        let handle = unsafe { OpenEventW(SYNCHRONIZE, 0, name.as_ptr()) };
+        if handle.is_null() {
+            None
+        } else {
+            Some(Self(handle))
+        }
+    }
+
+    fn signaled(&self) -> bool {
+        // SAFETY: this guard owns a live event handle and the wait never blocks.
+        (unsafe { WaitForSingleObject(self.0, 0) }) == WAIT_OBJECT_0
+    }
+}
+
+impl Drop for ShutdownEvent {
+    fn drop(&mut self) {
+        // SAFETY: the guard owns the handle obtained from OpenEventW.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+const RESPONSE_TOO_LARGE: &str = "IPC response exceeds maximum frame size";
 
 fn pipe_name(name: &str) -> Vec<u16> {
     name.encode_utf16().chain([0]).collect()
@@ -145,16 +179,19 @@ fn request(endpoint: &str, req: IpcRequest) -> Result<IpcResponse, String> {
             .len()
             .min(MAX_IPC_FRAME_BYTES.saturating_sub(bytes.len()) + 1);
         if let Some(end) = chunk[..scan_end].iter().position(|&b| b == b'\n') {
-            if bytes.len() + end > MAX_IPC_FRAME_BYTES {
-                return Err("Invalid IPC response size".into());
+            if bytes.len() + end >= MAX_IPC_FRAME_BYTES {
+                return Err(RESPONSE_TOO_LARGE.into());
             }
             bytes.extend_from_slice(&chunk[..end]);
             let json = std::str::from_utf8(&bytes).map_err(|e| e.to_string())?;
             return decode_json_line(json).map_err(|e| e.to_string());
         }
         bytes.extend_from_slice(chunk);
-        if read == 0 || bytes.len() > MAX_IPC_FRAME_BYTES {
-            return Err("Invalid IPC response size".into());
+        if bytes.len() >= MAX_IPC_FRAME_BYTES {
+            return Err(RESPONSE_TOO_LARGE.into());
+        }
+        if read == 0 {
+            return Err("Incomplete IPC response".into());
         }
     }
 }
@@ -203,6 +240,18 @@ pub struct Client {
 }
 
 impl Client {
+    #[cfg(test)]
+    pub(crate) fn with_test_response(response: IpcResponse) -> Self {
+        let (sender, replies) = mpsc::channel();
+        sender.send(Ok(response)).unwrap();
+        let (_, stopped) = mpsc::channel();
+        Self {
+            tx: None,
+            replies,
+            stopped,
+        }
+    }
+
     pub fn connect_to(ctx: egui::Context, mode: Connect, endpoint: String) -> Self {
         let (tx, rx) = mpsc::channel();
         let (out, replies) = mpsc::channel();
@@ -224,51 +273,99 @@ impl Client {
                 None => request(&endpoint, req),
             };
             let subscription = |active| IpcRequest::SetTelemetrySubscription { active };
-            match call(subscription(true)) {
+            let subscribed = match call(subscription(true)) {
                 Err(e) => {
                     publish(Err(e));
                     return;
                 }
-                Ok(error @ IpcResponse::Error { .. }) => publish(Ok(error)),
-                _ => {}
-            }
-            loop {
+                Ok(error @ IpcResponse::Error { .. }) => {
+                    publish(Ok(error));
+                    false
+                }
+                Ok(IpcResponse::Ok { .. }) => true,
+                Ok(_) => false,
+            };
+            let event = if subscribed && mode != Connect::Mock {
+                ShutdownEvent::open(&endpoint)
+            } else {
+                None
+            };
+            let shutdown = || event.as_ref().is_some_and(ShutdownEvent::signaled);
+            let closing = 'worker: loop {
+                if shutdown() {
+                    break true;
+                }
                 match call(IpcRequest::GetStatus {
                     include_telemetry: true,
                 }) {
                     Ok(status @ IpcResponse::Status(_)) => publish(Ok(status)),
+                    Ok(IpcResponse::Shutdown) => break true,
                     Ok(IpcResponse::Error { message, .. }) | Err(message) => {
+                        if shutdown() {
+                            break true;
+                        }
                         publish(Err(message));
-                        break;
+                        break false;
                     }
                     _ => {
                         publish(Err("Unexpected response to GetStatus".into()));
-                        break;
+                        break false;
                     }
                 }
-                match rx.recv_timeout(Duration::from_secs(1)) {
-                    Ok(cmd) => {
-                        let reply = call(cmd);
-                        let disconnected = reply.is_err();
+                let poll_at = Instant::now() + Duration::from_secs(1);
+                let cmd = loop {
+                    if shutdown() {
+                        break 'worker true;
+                    }
+                    let remaining = poll_at.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        continue 'worker;
+                    }
+                    let slice = remaining.min(Duration::from_millis(150));
+                    match rx.recv_timeout(slice) {
+                        Ok(cmd) => break cmd,
+                        Err(RecvTimeoutError::Disconnected) => break 'worker false,
+                        Err(RecvTimeoutError::Timeout) => {}
+                    }
+                };
+                if shutdown() {
+                    break true;
+                }
+                let backup_action = match cmd {
+                    IpcRequest::ExportFullConfigToml => Some("export"),
+                    IpcRequest::ImportFullConfigToml { .. } => Some("restore"),
+                    _ => None,
+                };
+                match call(cmd) {
+                    Ok(IpcResponse::Shutdown) => break true,
+                    Err(_) if shutdown() => break true,
+                    Err(message) => {
+                        if let Some(action) = backup_action {
+                            publish(Ok(IpcResponse::Error {
+                                code: "backup_failed".into(),
+                                message: format!("Could not {action} the full backup ({message})."),
+                            }));
+                        } else {
+                            publish(Err(message));
+                            break false;
+                        }
+                    }
+                    Ok(reply) => {
                         // Some core commands return the refreshed snapshot directly.
-                        if matches!(
-                            reply,
-                            Ok(IpcResponse::Status(_) | IpcResponse::Telemetry(_))
-                        ) {
+                        if matches!(reply, IpcResponse::Status(_) | IpcResponse::Telemetry(_)) {
                             publish(Ok(IpcResponse::Ok {
                                 message: "Core updated".into(),
                             }));
                         }
-                        publish(reply);
-                        if disconnected {
-                            break;
-                        }
+                        publish(Ok(reply));
                     }
-                    Err(RecvTimeoutError::Disconnected) => break,
-                    Err(RecvTimeoutError::Timeout) => {}
                 }
+            };
+            if closing || shutdown() {
+                publish(Ok(IpcResponse::Shutdown));
+            } else if subscribed {
+                let _ = call(subscription(false));
             }
-            let _ = call(subscription(false));
             let _ = done.send(());
         });
         Self {

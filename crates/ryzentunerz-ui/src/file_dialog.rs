@@ -7,6 +7,8 @@ pub enum Dialog {
     Library,
     Import,
     Export,
+    ImportConfig,
+    ExportConfig,
 }
 
 pub fn choose(kind: Dialog) -> Result<Option<PathBuf>, String> {
@@ -14,8 +16,9 @@ pub fn choose(kind: Dialog) -> Result<Option<PathBuf>, String> {
         Dialog::Executable => ("Executable", "exe"),
         Dialog::Library => ("Dynamic library", "dll"),
         Dialog::Import | Dialog::Export => ("TOML profile", "toml"),
+        Dialog::ImportConfig | Dialog::ExportConfig => ("TOML backup", "toml"),
     };
-    let save = matches!(kind, Dialog::Export);
+    let save = matches!(kind, Dialog::Export | Dialog::ExportConfig);
     let filter: Vec<u16> = format!("{label} (*.{extension})\0*.{extension}\0\0")
         .encode_utf16()
         .collect();

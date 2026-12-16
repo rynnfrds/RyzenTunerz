@@ -195,3 +195,132 @@ fn settings_rules_and_subscription_are_session_local() {
     ));
     assert_eq!(MockUiBackend::default().state.config.theme, ThemeMode::Dark);
 }
+
+#[test]
+fn overlay_config_and_toggle_update_status() {
+    let mut mock = MockUiBackend::default();
+    let config = OsdConfig {
+        enabled: true,
+        corner: OsdCorner::BottomRight,
+        opacity_percent: 60,
+        refresh_ms: 250,
+        ..Default::default()
+    };
+    ok(
+        &mut mock,
+        SetOsdConfig {
+            config: config.clone(),
+        },
+    );
+    assert_eq!(mock.state.config.osd, config);
+    assert!(mock.state.osd_status.active);
+    ok(&mut mock, ToggleOsd);
+    assert_eq!(
+        mock.state.config.osd,
+        OsdConfig {
+            enabled: false,
+            ..config
+        }
+    );
+    assert!(!mock.state.osd_status.active);
+    ok(&mut mock, ToggleOsd);
+    assert!(mock.state.config.osd.enabled);
+    assert!(mock.state.osd_status.active);
+}
+
+#[test]
+fn automation_settings_are_saved_in_the_snapshot() {
+    let mut mock = MockUiBackend::default();
+    let power = PowerAutomationConfig {
+        auto_switch_enabled: true,
+        low_battery_threshold_percent: 35,
+        ..Default::default()
+    };
+    let hotkeys = HotkeyConfig {
+        enabled: true,
+        tray_notifications_enabled: false,
+        toggle_osd: Some("Ctrl+Shift+O".into()),
+        ..Default::default()
+    };
+    let watchdog = WatchdogConfig {
+        enabled: true,
+        interval_s: 120,
+    };
+    ok(
+        &mut mock,
+        SetPowerAutomation {
+            config: power.clone(),
+        },
+    );
+    ok(
+        &mut mock,
+        SetHotkeyConfig {
+            config: hotkeys.clone(),
+        },
+    );
+    ok(
+        &mut mock,
+        SetWatchdogConfig {
+            config: watchdog.clone(),
+        },
+    );
+    assert_eq!(mock.state.config.power_automation, power);
+    assert_eq!(mock.state.config.hotkeys, hotkeys);
+    assert_eq!(mock.state.config.watchdog, watchdog);
+}
+
+#[test]
+fn running_app_list_contains_sample_windows_with_executable_paths() {
+    let mut mock = MockUiBackend::default();
+    let IpcResponse::RunningApps { apps } = mock.handle(ListRunningApps) else {
+        panic!("Expected running applications");
+    };
+    assert_eq!(apps.len(), 3);
+    assert!(apps.iter().any(|app| app.exe_name == "Cyberpunk2077.exe"));
+    for app in apps {
+        assert_ne!(app.pid, 0);
+        assert!(!app.window_title.is_empty());
+        assert!(std::path::Path::new(&app.full_path).is_absolute());
+        assert!(app.full_path.ends_with(&app.exe_name));
+    }
+}
+
+#[test]
+fn backup_round_trip_preserves_local_consent_and_baseline() {
+    let mut source = MockUiBackend::default();
+    source.state.config.theme = ThemeMode::Light;
+    source.state.config.osd.enabled = true;
+    source.state.config.power_automation.auto_switch_enabled = true;
+    source.state.config.hotkeys.enabled = true;
+    source.state.config.watchdog.enabled = true;
+    source.state.config.consent.igpu_clock_accepted = true;
+    source.state.config.active_profile_id = "gaming".into();
+    source.state.config.oem_snapshot = None;
+    let IpcResponse::ExportedConfigToml { toml_content } = source.handle(ExportFullConfigToml)
+    else {
+        panic!("Expected a full backup");
+    };
+    let parsed = toml::from_str::<RyzenTunerzConfig>(&toml_content).unwrap();
+    assert_eq!(parsed, source.state.config);
+
+    let mut recipient = MockUiBackend::default();
+    recipient.state.config.consent.curve_optimizer_accepted = true;
+    let mut expected = source.state.config.clone();
+    expected.consent.clone_from(&recipient.state.config.consent);
+    expected
+        .oem_snapshot
+        .clone_from(&recipient.state.config.oem_snapshot);
+    ok(&mut recipient, ImportFullConfigToml { toml_content });
+    assert_eq!(recipient.state.config, expected);
+    assert_eq!(recipient.state.active_profile_id, "gaming");
+    assert_eq!(recipient.state.effective_profile_id, "gaming");
+    assert!(recipient.state.osd_status.active);
+
+    assert!(matches!(
+        recipient.handle(ImportFullConfigToml {
+            toml_content: "[invalid".into()
+        }),
+        IpcResponse::Error { .. }
+    ));
+    assert_eq!(recipient.state.config, expected);
+}
