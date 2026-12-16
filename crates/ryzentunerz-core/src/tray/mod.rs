@@ -1,1 +1,249 @@
-// Native Win32 system tray module (owned by Codex-2).
+use crate::profiles::PRESETS;
+use ryzentunerz_common::{ProfileKind, WindowsPowerMode};
+
+#[cfg(windows)]
+mod win32;
+#[cfg(windows)]
+pub use win32::{TrayController, TrayHandle, spawn_tray_thread};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrayCommand {
+    SelectProfile(String),
+    SetWindowsPowerMode(WindowsPowerMode),
+    ToggleAdaptive,
+    RestoreOemSettings,
+    OpenSettings,
+    Exit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TrayViewModel {
+    pub active_profile_id: String,
+    pub active_profile_name: String,
+    pub active_profile_kind: ProfileKind,
+    pub custom_profiles: Vec<(String, String)>,
+    pub power_mode: WindowsPowerMode,
+    pub adaptive_enabled: bool,
+    pub backend_summary: String,
+}
+
+#[derive(Debug)]
+enum MenuItem {
+    Header(String),
+    Separator,
+    Action(String, TrayCommand),
+    Toggle(String, TrayCommand, bool),
+    Radio(String, TrayCommand, bool),
+    Submenu(&'static str, Vec<MenuItem>),
+}
+
+impl TrayViewModel {
+    fn menu(&self) -> Vec<MenuItem> {
+        use MenuItem::*;
+        use TrayCommand::*;
+        let profile = |id: &str, name: &str| {
+            Radio(
+                name.into(),
+                SelectProfile(id.into()),
+                self.active_profile_id == id,
+            )
+        };
+        let mut items = vec![
+            Header(format!("Current Profile: {}", self.active_profile_name)),
+            Separator,
+        ];
+        items.extend(
+            PRESETS
+                .iter()
+                .map(|&(id, kind)| profile(id, kind.display_name())),
+        );
+        let custom = self
+            .custom_profiles
+            .iter()
+            .map(|(id, name)| profile(id, name))
+            .collect();
+        let modes = [
+            WindowsPowerMode::BestPowerEfficiency,
+            WindowsPowerMode::Balanced,
+            WindowsPowerMode::BestPerformance,
+        ]
+        .into_iter()
+        .map(|mode| {
+            Radio(
+                mode.display_name().into(),
+                SetWindowsPowerMode(mode),
+                mode == self.power_mode,
+            )
+        })
+        .collect();
+        items.extend([
+            Submenu("Custom Profiles", custom),
+            Separator,
+            Submenu("Windows Power Mode", modes),
+            Toggle(
+                "Adaptive Performance".into(),
+                ToggleAdaptive,
+                self.adaptive_enabled,
+            ),
+            Action("Restore OEM Settings".into(), RestoreOemSettings),
+            Separator,
+            Action("Open Settings".into(), OpenSettings),
+            Action("Exit".into(), Exit),
+        ]);
+        items
+    }
+
+    fn tooltip(&self) -> [u16; 128] {
+        let text = format!(
+            "RyzenTunerz - {}\n{}\n{}",
+            self.active_profile_name,
+            self.power_mode.display_name(),
+            self.backend_summary
+        );
+        let mut tip = [0; 128];
+        let mut pos = 0;
+        for ch in text.chars().filter(|&c| c != '\0') {
+            if pos + ch.len_utf16() >= tip.len() {
+                break;
+            }
+            pos += ch.encode_utf16(&mut tip[pos..]).len();
+        }
+        tip
+    }
+}
+
+/// 10x10 pixel glyphs inset into a 16x16 ARGB tile. Integer coordinates
+/// avoid text rasterization or reliance on an installed symbol font.
+fn icon_pixels(kind: ProfileKind) -> [u32; 256] {
+    use ProfileKind::*;
+    let (color, rows): (u32, [u16; 10]) = match kind {
+        // Chip, leaf, scales, lightning, controller, sliders.
+        OemDefault => (
+            0x536279,
+            [
+                0x0a4, 0x1fe, 0x102, 0x331, 0x132, 0x132, 0x331, 0x102, 0x1fe, 0x0a4,
+            ],
+        ),
+        Eco => (
+            0x087e49,
+            [
+                0x003, 0x01f, 0x07f, 0x0f3, 0x1e7, 0x1cf, 0x19e, 0x0fc, 0x1c0, 0x300,
+            ],
+        ),
+        Balanced => (
+            0x1765c4,
+            [
+                0x030, 0x1fe, 0x132, 0x132, 0x2b5, 0x2b5, 0x3b7, 0x030, 0x030, 0x0fc,
+            ],
+        ),
+        Performance => (
+            0xc7480d,
+            [
+                0x01c, 0x038, 0x070, 0x0e0, 0x1fe, 0x0fc, 0x038, 0x070, 0x0e0, 0x0c0,
+            ],
+        ),
+        Gaming => (
+            0x763ccb,
+            [0, 0x0cc, 0x1fe, 0x3bb, 0x31f, 0x3b5, 0x3ff, 0x38e, 0x306, 0],
+        ),
+        Custom => (
+            0x126f80,
+            [0x0c0, 0x3ff, 0x0c0, 0, 0x00c, 0x3ff, 0x00c, 0, 0x3ff, 0x060],
+        ),
+    };
+    std::array::from_fn(|i| {
+        let (x, y) = (i % 16, i / 16);
+        if x.min(15 - x) + y.min(15 - y) < 2 {
+            0
+        } else if (3..13).contains(&x) && (3..13).contains(&y) && rows[y - 3] & (1 << (12 - x)) != 0
+        {
+            0xffffffff
+        } else {
+            0xff000000 | color
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn view_model_selects_exactly_one_profile_and_mode() {
+        let view = TrayViewModel {
+            active_profile_id: "mine".into(),
+            active_profile_name: "Mine".into(),
+            active_profile_kind: ProfileKind::Custom,
+            custom_profiles: vec![("mine".into(), "Mine".into())],
+            adaptive_enabled: true,
+            power_mode: WindowsPowerMode::BestPerformance,
+            ..Default::default()
+        };
+        let menu = view.menu();
+        assert!(matches!(&menu[0],MenuItem::Header(s) if s=="Current Profile: Mine"));
+        let mut checked = Vec::new();
+        for item in &menu {
+            match item {
+                MenuItem::Submenu(_, items) => {
+                    for entry in items {
+                        if let MenuItem::Radio(_, cmd, true) = entry {
+                            checked.push(cmd.clone());
+                        }
+                    }
+                }
+                MenuItem::Toggle(_, cmd, true) | MenuItem::Radio(_, cmd, true) => {
+                    checked.push(cmd.clone())
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            checked,
+            [
+                TrayCommand::SelectProfile("mine".into()),
+                TrayCommand::SetWindowsPowerMode(view.power_mode),
+                TrayCommand::ToggleAdaptive
+            ]
+        );
+        assert!(matches!(
+            &menu.last(),
+            Some(MenuItem::Action(_, TrayCommand::Exit))
+        ));
+    }
+    #[test]
+    fn preset_ids_and_unicode_tooltip() {
+        let view = TrayViewModel {
+            active_profile_id: "eco".into(),
+            backend_summary: "🚀".repeat(150),
+            ..Default::default()
+        };
+        let menu = view.menu();
+        assert!(
+            matches!(&menu[2],MenuItem::Radio(_,TrayCommand::SelectProfile(id),true) if id=="eco")
+        );
+        assert_eq!(
+            menu.iter()
+                .filter(|item| matches!(item, MenuItem::Radio(..)))
+                .count(),
+            4
+        );
+        let tip = view.tooltip();
+        assert_eq!(tip[127], 0);
+        assert!(String::from_utf16(&tip).is_ok());
+    }
+    #[test]
+    fn icons_are_distinct_and_have_transparency() {
+        let mut icons = std::collections::HashSet::new();
+        for kind in [
+            ProfileKind::OemDefault,
+            ProfileKind::Eco,
+            ProfileKind::Balanced,
+            ProfileKind::Performance,
+            ProfileKind::Gaming,
+            ProfileKind::Custom,
+        ] {
+            let pixels = icon_pixels(kind);
+            assert!(pixels.contains(&0) && pixels.contains(&0xffffffff));
+            assert!(icons.insert(pixels));
+        }
+    }
+}

@@ -1,0 +1,332 @@
+use super::*;
+use std::{
+    ffi::CStr,
+    io,
+    ptr::{null, null_mut},
+};
+use windows_sys::{
+    Win32::{
+        Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, FreeLibrary, HMODULE, LocalFree},
+        System::{
+            LibraryLoader::{GetProcAddress, LoadLibraryW},
+            Power::*,
+        },
+    },
+    core::{GUID, w},
+};
+
+const PROCESSOR: GUID = GUID::from_u128(0x54533251_82be_4824_96c1_47b60b740d00);
+const BOOST: GUID = GUID::from_u128(0xbe337238_0d82_4146_a960_4f3749d470c7);
+const MIN: GUID = GUID::from_u128(0x893dee8e_2bef_41e0_89c6_b55d0929964c);
+const MAX: GUID = GUID::from_u128(0xbc5038f7_23e0_4960_96da_33abaf5935ec);
+
+fn guid_text(g: &GUID) -> String {
+    let tail = u64::from_be_bytes(g.data4);
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+        g.data1,
+        g.data2,
+        g.data3,
+        tail >> 48,
+        tail & 0xffff_ffff_ffff
+    )
+}
+
+fn parse_guid(text: &str) -> Result<GUID, PowerError> {
+    let invalid = || PowerError::InvalidPlan(text.to_owned());
+    if text.len() != 36 {
+        return Err(invalid());
+    }
+    let digits = text.replace('-', "");
+    let g = GUID::from_u128(u128::from_str_radix(&digits, 16).map_err(|_| invalid())?);
+    if !guid_text(&g).eq_ignore_ascii_case(text) {
+        return Err(invalid());
+    }
+    Ok(g)
+}
+
+fn check(name: &'static str, code: u32) -> Result<(), PowerError> {
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(PowerError::Windows(
+            name,
+            io::Error::from_raw_os_error(code as i32),
+        ))
+    }
+}
+
+fn active_plan() -> Result<GUID, PowerError> {
+    let mut ptr = null_mut();
+    unsafe {
+        check(
+            "PowerGetActiveScheme",
+            PowerGetActiveScheme(null_mut(), &mut ptr),
+        )?;
+        if ptr.is_null() {
+            return Err(PowerError::InvalidPlan("null GUID".into()));
+        }
+        let guid = *ptr;
+        LocalFree(ptr.cast());
+        Ok(guid)
+    }
+}
+
+fn activate(plan: &GUID) -> Result<(), PowerError> {
+    check("PowerSetActiveScheme", unsafe {
+        PowerSetActiveScheme(null_mut(), plan)
+    })
+}
+
+fn friendly_name(plan: &GUID) -> String {
+    let mut size = 0;
+    unsafe {
+        let status = PowerReadFriendlyName(null_mut(), plan, null(), null(), null_mut(), &mut size);
+        if !matches!(status, 0 | ERROR_MORE_DATA) || size < 2 {
+            return guid_text(plan);
+        }
+        let mut name = vec![0u16; size.div_ceil(2) as usize];
+        if PowerReadFriendlyName(
+            null_mut(),
+            plan,
+            null(),
+            null(),
+            name.as_mut_ptr().cast(),
+            &mut size,
+        ) != 0
+        {
+            return guid_text(plan);
+        }
+        String::from_utf16_lossy(name.split(|&c| c == 0).next().unwrap_or_default())
+    }
+}
+
+fn plans(active: &str) -> Result<Vec<WindowsPowerPlanInfo>, PowerError> {
+    let mut plans = Vec::new();
+    for index in 0.. {
+        let mut plan = GUID::default();
+        let mut size = size_of::<GUID>() as u32;
+        let result = unsafe {
+            PowerEnumerate(
+                null_mut(),
+                null(),
+                null(),
+                ACCESS_SCHEME,
+                index,
+                (&raw mut plan).cast(),
+                &mut size,
+            )
+        };
+        if result == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        check("PowerEnumerate", result)?;
+        let guid = guid_text(&plan);
+        plans.push(WindowsPowerPlanInfo {
+            is_active: guid == active,
+            guid,
+            name: friendly_name(&plan),
+        });
+    }
+    Ok(plans)
+}
+
+fn read_index(plan: &GUID, ac: bool, setting: &GUID) -> Option<u32> {
+    let read = if ac {
+        PowerReadACValueIndex
+    } else {
+        PowerReadDCValueIndex
+    };
+    let mut value = 0;
+    let status = unsafe { read(null_mut(), plan, &PROCESSOR, setting, &mut value) };
+    (status == 0).then_some(value)
+}
+
+fn percentage(plan: &GUID, ac: bool, setting: &GUID) -> Option<u8> {
+    read_index(plan, ac, setting)
+        .filter(|&value| value <= 100)
+        .map(|value| value as u8)
+}
+
+const EFFICIENCY: u128 = 0x961cc777_2547_4f9d_8174_7d86181b8a7a;
+const PERFORMANCE: u128 = 0xded574b5_45a0_4f42_8737_46345c09c238;
+
+fn overlay_guid(mode: WindowsPowerMode) -> GUID {
+    GUID::from_u128(match mode {
+        WindowsPowerMode::BestPowerEfficiency => EFFICIENCY,
+        WindowsPowerMode::Balanced => 0,
+        WindowsPowerMode::BestPerformance => PERFORMANCE,
+    })
+}
+
+struct Overlay(HMODULE);
+impl Drop for Overlay {
+    fn drop(&mut self) {
+        unsafe {
+            FreeLibrary(self.0);
+        }
+    }
+}
+impl Overlay {
+    fn load() -> Option<Self> {
+        let module = unsafe { LoadLibraryW(w!("powrprof.dll")) };
+        if module.is_null() {
+            None
+        } else {
+            Some(Self(module))
+        }
+    }
+    fn query(&self, name: &CStr) -> Option<WindowsPowerMode> {
+        // Both optional overlay getters take a caller-owned GUID, unlike PowerGetActiveScheme.
+        let mut guid = GUID::default();
+        unsafe {
+            let address = GetProcAddress(self.0, name.as_ptr().cast())?;
+            let get: unsafe extern "system" fn(*mut GUID) -> u32 = std::mem::transmute(address);
+            if get(&mut guid) != 0 {
+                return None;
+            }
+        }
+        [
+            WindowsPowerMode::BestPowerEfficiency,
+            WindowsPowerMode::Balanced,
+            WindowsPowerMode::BestPerformance,
+        ]
+        .into_iter()
+        .find(|&mode| guid_text(&guid) == guid_text(&overlay_guid(mode)))
+    }
+    fn current(&self) -> Option<WindowsPowerMode> {
+        self.query(c"PowerGetEffectiveOverlayScheme")
+            .or_else(|| self.query(c"PowerGetActualOverlayScheme"))
+    }
+    fn set(&self, mode: WindowsPowerMode) -> Result<(), PowerError> {
+        unsafe {
+            let address = GetProcAddress(self.0, c"PowerSetActiveOverlayScheme".as_ptr().cast())
+                .ok_or(PowerError::OverlayUnsupported)?;
+            let set: unsafe extern "system" fn(*const GUID) -> u32 = std::mem::transmute(address);
+            check("PowerSetActiveOverlayScheme", set(&overlay_guid(mode)))
+        }
+    }
+}
+
+#[derive(Default, Debug)]
+pub struct Win32PowerProvider;
+impl Win32PowerProvider {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl PowerProvider for Win32PowerProvider {
+    fn read_state(&self) -> Result<PowerState, PowerError> {
+        let plan = active_plan()?;
+        let guid = guid_text(&plan);
+        let available = plans(&guid)?;
+        let name = available
+            .iter()
+            .find(|p| p.is_active)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| friendly_name(&plan));
+        let mut status = SYSTEM_POWER_STATUS::default();
+        if unsafe { GetSystemPowerStatus(&mut status) } == 0 {
+            return Err(PowerError::Windows(
+                "GetSystemPowerStatus",
+                io::Error::last_os_error(),
+            ));
+        }
+        let mode = Overlay::load().and_then(|overlay| overlay.current());
+        Ok(PowerState {
+            overlay_supported_on_active_plan: guid == BALANCED_PLAN && mode.is_some(),
+            active_power_mode: mode.unwrap_or_default(),
+            active_plan_guid: guid,
+            active_plan_name: name,
+            available_plans: available,
+            ac_online: status.ACLineStatus == 1,
+            battery_percent: (status.BatteryLifePercent <= 100)
+                .then_some(status.BatteryLifePercent),
+            energy_saver_active: status.SystemStatusFlag == 1,
+            ac_boost_mode: read_index(&plan, true, &BOOST).and_then(ProcessorBoostMode::from_index),
+            dc_boost_mode: read_index(&plan, false, &BOOST)
+                .and_then(ProcessorBoostMode::from_index),
+            ac_min_state: percentage(&plan, true, &MIN),
+            ac_max_state: percentage(&plan, true, &MAX),
+            dc_min_state: percentage(&plan, false, &MIN),
+            dc_max_state: percentage(&plan, false, &MAX),
+        })
+    }
+
+    fn set_power_mode(&mut self, mode: WindowsPowerMode) -> Result<(), PowerError> {
+        if guid_text(&active_plan()?) != BALANCED_PLAN {
+            return Err(PowerError::OverlayUnsupported);
+        }
+        Overlay::load()
+            .ok_or(PowerError::OverlayUnsupported)?
+            .set(mode)
+    }
+    fn set_power_plan(&mut self, guid: &str) -> Result<(), PowerError> {
+        activate(&parse_guid(guid)?)
+    }
+    fn set_processor_settings(
+        &mut self,
+        ac: bool,
+        boost: Option<ProcessorBoostMode>,
+        min: Option<u8>,
+        max: Option<u8>,
+    ) -> Result<(), PowerError> {
+        if boost.is_none() && min.is_none() && max.is_none() {
+            return Ok(());
+        }
+        let plan = active_plan()?;
+        validate(
+            min.or_else(|| percentage(&plan, ac, &MIN)),
+            max.or_else(|| percentage(&plan, ac, &MAX)),
+        )?;
+        let write = if ac {
+            PowerWriteACValueIndex
+        } else {
+            PowerWriteDCValueIndex
+        };
+        for (setting, value) in [
+            (&BOOST, boost.map(ProcessorBoostMode::to_index)),
+            (&MIN, min.map(u32::from)),
+            (&MAX, max.map(u32::from)),
+        ] {
+            if let Some(index) = value {
+                let result = unsafe { write(null_mut(), &plan, &PROCESSOR, setting, index) };
+                check(
+                    if ac {
+                        "PowerWriteACValueIndex"
+                    } else {
+                        "PowerWriteDCValueIndex"
+                    },
+                    result,
+                )?;
+            }
+        }
+        activate(&plan)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn plan_and_overlay_guid_formats() {
+        assert_eq!(
+            guid_text(&parse_guid(BALANCED_PLAN).unwrap()),
+            BALANCED_PLAN
+        );
+        assert!(parse_guid("xxx").is_err());
+        assert_eq!(
+            guid_text(&overlay_guid(WindowsPowerMode::BestPerformance)),
+            "ded574b5-45a0-4f42-8737-46345c09c238"
+        );
+        assert_eq!(
+            guid_text(&overlay_guid(WindowsPowerMode::BestPowerEfficiency)),
+            "961cc777-2547-4f9d-8174-7d86181b8a7a"
+        );
+        assert_eq!(
+            guid_text(&overlay_guid(WindowsPowerMode::Balanced)),
+            "00000000-0000-0000-0000-000000000000"
+        );
+    }
+}
