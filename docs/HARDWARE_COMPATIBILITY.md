@@ -6,6 +6,20 @@ RyzenTunerz is developed and tested against:
 - **Processor:** AMD Ryzen 5 6600H with Radeon Graphics (`Rembrandt`, Zen 3+, CPUID Family `0x19` Model `68` Stepping `1`, Socket FP7, 6 Cores / 12 Threads)
 - **OS:** Windows 11 Pro (`Build 22621`, `x86_64`)
 
+### Ryzen 5 6600H reference specifications
+
+| Item | Reference |
+|---|---|
+| Process and release | 6 nm, monolithic, Q1 2022 |
+| Integrated graphics | Radeon 660M, 6 compute units / 384 shaders, 1.40-1.90 GHz |
+| Power rating | 45 W TDP, 54 W configurable TDP up, 35 W configurable TDP down |
+| Maximum junction temperature | 95 C |
+| Memory support | Up to 64 GB; LPDDR5-6400 or DDR5-4800 |
+
+OEM firmware and cooling determine the limits available on each laptop. [CPU-Monkey Ryzen 5 6600H specifications](https://www.cpu-monkey.com/en/cpu-amd_ryzen_5_6600h)
+
+RyzenTunerz uses 45 W as the 6600H fallback baseline. Rembrandt requests are capped at 54 W for STAPM and 95 °C for Tctl. Fast and Slow PPT share a 90 W software ceiling for package power requests. Firmware PM-table readback supplies the installed system's current limits. Restore OEM Settings caps values from older snapshots at the current software ceilings and reports the adjustment.
+
 ## Supported AMD Ryzen Mobile Families
 
 CPUID family/model mapping and SMU parameter capabilities are derived directly from `FlyGoat/RyzenAdj` (`v0.19.0`, `lib/cpuid.c` and `lib/api.c`):

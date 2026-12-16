@@ -50,10 +50,10 @@ fn bounds_checked_before_any_write() {
             }
         };
     }
-    check!(stapm_limit_mw, 8000, 75000);
-    check!(fast_limit_mw, 8000, 90000);
-    check!(slow_limit_mw, 8000, 90000);
-    check!(tctl_temp_c, 50, 100);
+    check!(stapm_limit_mw, 8000, info().family.max_safe_stapm_mw());
+    check!(fast_limit_mw, 8000, info().family.max_safe_ppt_mw());
+    check!(slow_limit_mw, 8000, info().family.max_safe_ppt_mw());
+    check!(tctl_temp_c, 50, info().family.max_safe_tctl_temp_c());
     check!(slow_time_s, 1, 900);
     check!(stapm_time_s, 1, 900);
     check!(igpu_clock_mhz, 200, 3000);
@@ -85,7 +85,7 @@ fn invalid_hierarchy_including_partial_profiles() {
         (Some(35000), Some(30000), Some(50000)),
         (Some(30000), Some(50000), Some(40000)),
         (Some(35000), None, Some(30000)),
-        (Some(55000), None, None),
+        (None, Some(44_000), None),
         (None, None, Some(50000)),
     ] {
         let p = TuningParams {
@@ -100,6 +100,48 @@ fn invalid_hierarchy_including_partial_profiles() {
         ));
     }
     assert!(b.applied_commands().is_empty());
+}
+
+#[test]
+fn non_hierarchical_readback_can_transition_to_valid_profile() {
+    let mut b = MockHardwareBackend::with_oem_limits(TuningParams {
+        stapm_limit_mw: Some(44_000),
+        slow_limit_mw: Some(25_000),
+        fast_limit_mw: Some(46_000),
+        tctl_temp_c: Some(95),
+        ..Default::default()
+    });
+    let request = TuningParams {
+        stapm_limit_mw: Some(44_000),
+        slow_limit_mw: Some(47_000),
+        fast_limit_mw: Some(55_000),
+        tctl_temp_c: Some(86),
+        stapm_time_s: Some(50),
+        slow_time_s: Some(45),
+        cpu_boost_hint: Some(CpuPowerHint::MaxPerformance),
+        ..Default::default()
+    };
+
+    let report = apply(&mut b, &request);
+
+    assert!(report.entries.iter().all(|entry| entry.status == Applied));
+    assert_eq!(
+        b.applied_commands(),
+        &[
+            FastLimitMw(55_000),
+            SlowLimitMw(47_000),
+            StapmLimitMw(44_000),
+            TctlTempC(86),
+            StapmTimeS(50),
+            SlowTimeS(45),
+            MaxPerformance,
+        ]
+    );
+    let actual = b.read_current_limits().unwrap();
+    assert_eq!(actual.stapm_limit_mw, Some(44_000));
+    assert_eq!(actual.slow_limit_mw, Some(47_000));
+    assert_eq!(actual.fast_limit_mw, Some(55_000));
+    assert_eq!(actual.tctl_temp_c, Some(86));
 }
 
 #[test]
@@ -189,7 +231,7 @@ fn failed_fast_limit_does_not_allow_unsafe_slow_limit() {
 fn raising_and_lowering_limits_keeps_valid_order() {
     let mut b = MockHardwareBackend::new();
     let high = TuningParams {
-        stapm_limit_mw: Some(70_000),
+        stapm_limit_mw: Some(54_000),
         slow_limit_mw: Some(75_000),
         fast_limit_mw: Some(80_000),
         ..Default::default()
@@ -207,7 +249,7 @@ fn raising_and_lowering_limits_keeps_valid_order() {
         &[
             FastLimitMw(80_000),
             SlowLimitMw(75_000),
-            StapmLimitMw(70_000),
+            StapmLimitMw(54_000),
             StapmLimitMw(25_000),
             SlowLimitMw(30_000),
             FastLimitMw(35_000),
@@ -256,6 +298,27 @@ fn sleep_reset_detected_and_oem_restored() {
 }
 
 #[test]
+fn restore_oem_settings_repairs_non_hierarchical_readback() {
+    let mut oem_backend = MockHardwareBackend::new();
+    let oem = capture_oem_snapshot(&mut oem_backend, &info(), WindowsPowerConfig::default());
+    assert!(oem.verified);
+
+    let mut b = MockHardwareBackend::with_oem_limits(TuningParams {
+        stapm_limit_mw: Some(44_000),
+        slow_limit_mw: Some(25_000),
+        fast_limit_mw: Some(46_000),
+        ..Default::default()
+    });
+    let report = restore_oem_settings(&mut b, &oem, &info(), &caps()).unwrap();
+
+    assert!(report.entries.iter().all(|entry| entry.status == Applied));
+    let actual = b.read_current_limits().unwrap();
+    assert_eq!(actual.stapm_limit_mw, oem.tuning.stapm_limit_mw);
+    assert_eq!(actual.slow_limit_mw, oem.tuning.slow_limit_mw);
+    assert_eq!(actual.fast_limit_mw, oem.tuning.fast_limit_mw);
+}
+
+#[test]
 fn unverified_baseline_and_snapshot_identity() {
     let mut b = MockHardwareBackend::with_oem_limits(TuningParams::default());
     let mut oem = capture_oem_snapshot(&mut b, &info(), WindowsPowerConfig::default());
@@ -272,7 +335,11 @@ fn unverified_baseline_and_snapshot_identity() {
 
 #[test]
 fn rejects_partial_power_write_when_peer_readback_missing() {
-    let mut b = MockHardwareBackend::with_oem_limits(TuningParams::default());
+    let mut b = MockHardwareBackend::with_oem_limits(TuningParams {
+        stapm_limit_mw: Some(44_000),
+        fast_limit_mw: Some(46_000),
+        ..Default::default()
+    });
     let partial = TuningParams {
         stapm_limit_mw: Some(25_000),
         ..Default::default()
@@ -415,4 +482,17 @@ fn unusable_vrm_or_skin_values_do_not_invalidate_oem_snapshot() {
     assert_eq!(oem.tuning.vrmsoc_current_ma, None);
     assert_eq!(oem.tuning.apu_skin_temp_c, Some(44));
     assert_eq!(oem.tuning.dgpu_skin_temp_c, None);
+}
+
+#[test]
+fn out_of_family_tctl_readback_is_omitted_without_losing_oem_power_limits() {
+    let mut b = MockHardwareBackend::new();
+    b.apply_param(TctlTempC(100)).unwrap();
+
+    let oem = capture_oem_snapshot(&mut b, &info(), WindowsPowerConfig::default());
+
+    assert!(oem.verified);
+    assert_eq!(oem.tuning.tctl_temp_c, None);
+    assert_eq!(oem.tuning.stapm_limit_mw, Some(45_000));
+    assert_eq!(oem.tuning.fast_limit_mw, Some(65_000));
 }

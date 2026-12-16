@@ -24,14 +24,20 @@ pub fn build_builtin_profiles(oem: &OemSnapshot, info: &HardwareInfo) -> Vec<Pro
         .unwrap_or_else(|| family.conservative_baseline_mw(&info.brand_name));
     let slow = oem.tuning.slow_limit_mw.unwrap_or(base);
     let fast = oem.tuning.fast_limit_mw.unwrap_or(slow);
-    let temp = oem.tuning.tctl_temp_c.unwrap_or(90);
+    let tctl_max = family.max_safe_tctl_temp_c();
+    let temp = oem.tuning.tctl_temp_c.unwrap_or(90).min(tctl_max);
+    let mut oem_tuning = oem.tuning.clone();
+    oem_tuning.stapm_limit_mw = oem_tuning
+        .stapm_limit_mw
+        .map(|value| value.min(family.max_safe_stapm_mw()));
+    oem_tuning.tctl_temp_c = oem_tuning.tctl_temp_c.map(|value| value.min(tctl_max));
     let pct = |mw: u32, percent: u64| (u64::from(mw) * percent / 100).min(u32::MAX as u64) as u32;
     let mut profiles = vec![Profile {
         id: "oem_default".into(),
         kind: Kind::OemDefault,
         name: Kind::OemDefault.display_name().into(),
         description: "Original OEM limits.".into(),
-        tuning: oem.tuning.clone(),
+        tuning: oem_tuning,
         windows_power: WindowsPowerConfig {
             power_mode: Some(Mode::Balanced),
             ..oem.windows_power.clone()
@@ -298,6 +304,28 @@ mod tests {
             assert!(t.stapm_limit_mw.unwrap() <= info.family.max_safe_stapm_mw());
             assert!(t.fast_limit_mw.unwrap() <= info.family.max_safe_ppt_mw());
         }
+    }
+
+    #[test]
+    fn rembrandt_presets_clamp_legacy_limits_to_family_ceiling() {
+        let (mut oem, mut info) = fixture(45_000, false);
+        info.family = RyzenFamily::Rembrandt;
+        oem.family = info.family;
+        oem.tuning.stapm_limit_mw = Some(60_000);
+        oem.tuning.slow_limit_mw = Some(62_000);
+        oem.tuning.fast_limit_mw = Some(65_000);
+        oem.tuning.tctl_temp_c = Some(100);
+
+        let builtins = build_builtin_profiles(&oem, &info);
+
+        assert_eq!(builtins[0].tuning.tctl_temp_c, Some(95));
+        assert_eq!(builtins[0].tuning.stapm_limit_mw, Some(54_000));
+        assert!(builtins.iter().skip(1).all(|profile| {
+            profile
+                .tuning
+                .tctl_temp_c
+                .is_some_and(|value| value <= info.family.max_safe_tctl_temp_c())
+        }));
     }
 
     #[test]

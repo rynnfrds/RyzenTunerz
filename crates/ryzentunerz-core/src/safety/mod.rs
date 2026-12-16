@@ -1,11 +1,11 @@
 use crate::backend::{BackendError, HardwareBackend, TuningParamCommand};
 use ryzentunerz_common::{
     ApplyParamStatus, Capabilities, CpuPowerHint, HardwareInfo, MAX_CO_ALL_CORE, MAX_FCLK_MHZ,
-    MAX_GFXCLK_MHZ, MAX_IGPU_CLOCK_MHZ, MAX_SKIN_TEMP_C, MAX_TCTL_TEMP_C, MAX_TIME_CONSTANT_S,
-    MAX_VRM_CURRENT_MA, MIN_CO_ALL_CORE, MIN_FCLK_MHZ, MIN_GFXCLK_MHZ, MIN_IGPU_CLOCK_MHZ,
-    MIN_POWER_LIMIT_MW, MIN_SKIN_TEMP_C, MIN_TCTL_TEMP_C, MIN_TIME_CONSTANT_S, MIN_VRM_CURRENT_MA,
-    OemSnapshot, OemSnapshotSource, ParamReadback, RequestedVsActual, RyzenFamily, TuningParams,
-    UserConsent, WindowsPowerConfig,
+    MAX_GFXCLK_MHZ, MAX_IGPU_CLOCK_MHZ, MAX_SKIN_TEMP_C, MAX_TIME_CONSTANT_S, MAX_VRM_CURRENT_MA,
+    MIN_CO_ALL_CORE, MIN_FCLK_MHZ, MIN_GFXCLK_MHZ, MIN_IGPU_CLOCK_MHZ, MIN_POWER_LIMIT_MW,
+    MIN_SKIN_TEMP_C, MIN_TCTL_TEMP_C, MIN_TIME_CONSTANT_S, MIN_VRM_CURRENT_MA, OemSnapshot,
+    OemSnapshotSource, ParamReadback, RequestedVsActual, RyzenFamily, TuningParams, UserConsent,
+    WindowsPowerConfig,
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -81,6 +81,20 @@ struct Request {
 }
 
 impl Request {
+    fn transition_preserves_pair(
+        old_a: Option<u32>,
+        new_a: Option<u32>,
+        old_b: Option<u32>,
+        new_b: Option<u32>,
+    ) -> bool {
+        let violation = |lower: Option<u32>, upper: Option<u32>| {
+            lower
+                .zip(upper)
+                .map_or(0, |(lower, upper)| lower.saturating_sub(upper))
+        };
+        violation(new_a, new_b) <= violation(old_a, old_b)
+    }
+
     fn fits_limits(&self, current: &TuningParams) -> bool {
         use TuningParamCommand::*;
         let (stapm, slow, fast) = (
@@ -89,12 +103,23 @@ impl Request {
             current.fast_limit_mw,
         );
         match self.cmd {
-            StapmLimitMw(v) => hierarchy(Some(v), slow, fast),
-            SlowLimitMw(v) => hierarchy(stapm, Some(v), fast),
-            FastLimitMw(v) => hierarchy(stapm, slow, Some(v)),
-            _ => return true,
+            StapmLimitMw(v) => {
+                let new = Some(v);
+                Self::transition_preserves_pair(stapm, new, slow, slow)
+                    && Self::transition_preserves_pair(stapm, new, fast, fast)
+            }
+            SlowLimitMw(v) => {
+                let new = Some(v);
+                Self::transition_preserves_pair(stapm, stapm, slow, new)
+                    && Self::transition_preserves_pair(slow, new, fast, fast)
+            }
+            FastLimitMw(v) => {
+                let new = Some(v);
+                Self::transition_preserves_pair(stapm, stapm, fast, new)
+                    && Self::transition_preserves_pair(slow, slow, fast, new)
+            }
+            _ => true,
         }
-        .is_ok()
     }
 
     fn matches(&self, value: f64) -> bool {
@@ -126,6 +151,7 @@ fn requests(
     use TuningParamCommand::*;
     let mut result = Vec::new();
     let ppt = info.family.max_safe_ppt_mw();
+    let tctl_max = info.family.max_safe_tctl_temp_c();
     macro_rules! add {
         ($field:ident,$unit:literal,$min:expr,$max:expr,$cmd:ident,$cap:ident,$allowed:expr) => {
             add!(
@@ -191,7 +217,7 @@ fn requests(
         tctl_temp_c,
         "°C",
         i64::from(MIN_TCTL_TEMP_C),
-        MAX_TCTL_TEMP_C,
+        tctl_max,
         TctlTempC,
         tctl_temp,
         true
@@ -412,6 +438,9 @@ pub fn capture_oem_snapshot(
             p.vrmmax_current_ma = current(p.vrmmax_current_ma);
             p.vrmsoc_current_ma = current(p.vrmsoc_current_ma);
             p.vrmsocmax_current_ma = current(p.vrmsocmax_current_ma);
+            p.tctl_temp_c = p
+                .tctl_temp_c
+                .filter(|v| (MIN_TCTL_TEMP_C..=info.family.max_safe_tctl_temp_c()).contains(v));
             p.apu_skin_temp_c =
                 temperature(p.apu_skin_temp_c).filter(|_| info.family != RyzenFamily::StrixPoint);
             p.dgpu_skin_temp_c = temperature(p.dgpu_skin_temp_c);
@@ -483,9 +512,9 @@ pub fn apply_safe_tuning(
         warnings: warnings(&pending),
         ..Default::default()
     };
-    let mut before = TuningParams::default();
+    let mut required_power_limits = (false, false, false);
     if pending.iter().any(|r| r.supported && r.unit == "mW") {
-        before = limits(backend)?;
+        let before = limits(backend)?;
         let req_stapm = params.stapm_limit_mw.filter(|_| caps.stapm_limit);
         let req_slow = params.slow_limit_mw.filter(|_| caps.slow_limit);
         let req_fast = params.fast_limit_mw.filter(|_| caps.fast_limit);
@@ -495,6 +524,7 @@ pub fn apply_safe_tuning(
         let need_stapm = caps.stapm_limit && (req_slow.is_some() || req_fast.is_some());
         let need_slow = caps.slow_limit && (req_stapm.is_some() || req_fast.is_some());
         let need_fast = caps.fast_limit && (req_stapm.is_some() || req_slow.is_some());
+        required_power_limits = (need_stapm, need_slow, need_fast);
         if (need_stapm && eff_stapm.is_none())
             || (need_slow && eff_slow.is_none())
             || (need_fast && eff_fast.is_none())
@@ -538,17 +568,36 @@ pub fn apply_safe_tuning(
         } else if !r.consented {
             entry.status = SkippedNoConsent;
         } else {
-            // If this change depends on an earlier one, check that firmware really
-            // accepted the prerequisite before crossing the original limit.
-            if !r.fits_limits(&before) {
-                let refreshed = limits(backend);
-                let reason = match refreshed {
-                    Ok(actual) if r.fits_limits(&actual) => {
-                        before = actual;
-                        None
+            if r.unit == "mW" {
+                // Previous writes can change a peer limit or be rejected by firmware.
+                // Validate every power write against the latest PM table readback.
+                let before = match limits(backend) {
+                    Ok(actual) => actual,
+                    Err(error) => {
+                        let reason = format!("Cannot verify current firmware limits: {error}");
+                        entry.status = Failed;
+                        report.warnings.push(format!("{}: {reason}", r.name));
+                        entry.detail = Some(reason);
+                        report.entries.push(entry);
+                        continue;
                     }
-                    Ok(_) => Some("Conflicts with current firmware limits".to_owned()),
-                    Err(error) => Some(format!("Cannot verify prerequisite: {error}")),
+                };
+                use TuningParamCommand::*;
+                let missing_required = (required_power_limits.0
+                    && !matches!(r.cmd, StapmLimitMw(_))
+                    && before.stapm_limit_mw.is_none())
+                    || (required_power_limits.1
+                        && !matches!(r.cmd, SlowLimitMw(_))
+                        && before.slow_limit_mw.is_none())
+                    || (required_power_limits.2
+                        && !matches!(r.cmd, FastLimitMw(_))
+                        && before.fast_limit_mw.is_none());
+                let reason = if missing_required {
+                    Some("Cannot verify required peer power limits".to_owned())
+                } else if !r.fits_limits(&before) {
+                    Some("Conflicts with current firmware limits".to_owned())
+                } else {
+                    None
                 };
                 if let Some(reason) = reason {
                     entry.status = Failed;
@@ -645,6 +694,17 @@ pub fn restore_oem_settings(
         return Err(SafetyError::SnapshotMismatch);
     }
     let mut params = oem.tuning.clone();
+    let stapm_max = info.family.max_safe_stapm_mw();
+    let clamped_stapm = params.stapm_limit_mw.filter(|value| *value > stapm_max);
+    if clamped_stapm.is_some() {
+        params.stapm_limit_mw = Some(stapm_max);
+    }
+    let clamped_tctl = params
+        .tctl_temp_c
+        .filter(|value| *value > info.family.max_safe_tctl_temp_c());
+    if clamped_tctl.is_some() {
+        params.tctl_temp_c = Some(info.family.max_safe_tctl_temp_c());
+    }
     // Restore cannot authorize an undervolt or force a sampled iGPU frequency.
     params.co_all_core = caps.curve_optimizer_all_core.then_some(0);
     params.igpu_clock_mhz = None;
@@ -657,6 +717,17 @@ pub fn restore_oem_settings(
         igpu_clock_accepted: false,
     };
     let mut report = apply_safe_tuning(backend, "oem_default", &params, info, caps, &reset)?;
+    if let Some(requested) = clamped_stapm {
+        report.warnings.push(format!(
+            "OEM STAPM snapshot value {requested} mW exceeded this family's safety ceiling; restoring at {stapm_max} mW"
+        ));
+    }
+    if let Some(requested) = clamped_tctl {
+        report.warnings.push(format!(
+            "OEM Tctl snapshot value {requested} C exceeded this family's safety ceiling; restoring at {} C",
+            info.family.max_safe_tctl_temp_c()
+        ));
+    }
     if !oem.verified || oem.source == OemSnapshotSource::FamilyRatedFallback {
         report
             .warnings

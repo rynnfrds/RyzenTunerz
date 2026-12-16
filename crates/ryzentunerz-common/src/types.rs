@@ -160,11 +160,22 @@ impl RyzenFamily {
     pub fn max_safe_stapm_mw(self) -> u32 {
         match self {
             Self::DragonRange | Self::FireRange | Self::StrixHalo => 120_000,
-            Self::Rembrandt | Self::Phoenix | Self::HawkPoint | Self::Cezanne => 75_000,
+            // Ryzen 5 6600H reference: 45 W base TDP, 54 W configurable TDP up, 35 W down.
+            Self::Rembrandt => 54_000,
+            Self::Phoenix | Self::HawkPoint | Self::Cezanne => 75_000,
             Self::Renoir | Self::Lucienne | Self::StrixPoint | Self::KrackanPoint => 65_000,
             Self::VanGogh | Self::Mendocino => 35_000,
             Self::Raven | Self::Picasso | Self::Dali => 45_000,
             Self::Unsupported | Self::NonAmd => 45_000,
+        }
+    }
+
+    /// Maximum Tctl thermal ceiling (degrees Celsius) from the processor thermal spec.
+    pub fn max_safe_tctl_temp_c(self) -> u32 {
+        match self {
+            // Ryzen 5 6600H: Tjmax 95 C.
+            Self::Rembrandt => 95,
+            _ => MAX_TCTL_TEMP_C,
         }
     }
 
@@ -1136,5 +1147,23 @@ mod tests {
 
         let ov: ActiveAppOverride = serde_json::from_str(r#"{"rule_id":"g1"}"#).unwrap();
         assert!(!ov.boost_applied);
+    }
+
+    #[test]
+    fn rembrandt_limits_match_primary_cpu_reference_without_changing_other_families() {
+        let family = RyzenFamily::Rembrandt;
+        assert_eq!(
+            family.conservative_baseline_mw("AMD Ryzen 5 6600H with Radeon Graphics"),
+            45_000
+        );
+        assert_eq!(family.max_safe_stapm_mw(), 54_000);
+        // Fast and slow PPT retain the existing family safety ceiling; cTDP-up
+        // is the separate sustained STAPM ceiling above.
+        assert_eq!(family.max_safe_ppt_mw(), 90_000);
+        assert_eq!(family.max_safe_tctl_temp_c(), 95);
+
+        assert_eq!(RyzenFamily::Phoenix.max_safe_stapm_mw(), 75_000);
+        assert_eq!(RyzenFamily::Phoenix.max_safe_ppt_mw(), 90_000);
+        assert_eq!(RyzenFamily::Phoenix.max_safe_tctl_temp_c(), MAX_TCTL_TEMP_C);
     }
 }

@@ -16,10 +16,10 @@ use crate::{
 use ipc_server::{IpcEnvelope, IpcServerHandle, send_ipc_request, spawn_ipc_server};
 use ryzentunerz_common::{
     ActiveAppOverride, AppRule, ApplyParamStatus, Capabilities, CoreStatusSnapshot, EventLogEntry,
-    EventSeverity, HardwareInfo, IpcRequest, IpcResponse, MOCK_PIPE_NAME, OsdConfig, OsdMetrics,
-    PIPE_NAME, PowerState, Profile, ProfileKind, RequestedVsActual, RunningAppInfo,
-    RyzenTunerzConfig, SecurityStatus, TelemetrySnapshot, TuningParams, WindowsPowerConfig,
-    shutdown_event_name,
+    EventSeverity, HardwareInfo, IpcRequest, IpcResponse, MOCK_PIPE_NAME, OemSnapshotSource,
+    OsdConfig, OsdMetrics, PIPE_NAME, PowerState, Profile, ProfileKind, RequestedVsActual,
+    RunningAppInfo, RyzenTunerzConfig, SecurityStatus, TelemetrySnapshot, TuningParams,
+    WindowsPowerConfig, shutdown_event_name,
 };
 use std::{
     collections::VecDeque,
@@ -329,8 +329,8 @@ impl CoreApp {
         if hardware.bios_if_ver.is_none() {
             hardware.bios_if_ver = backend.bios_if_ver();
         }
-        let capabilities =
-            hardware::effective_capabilities(hardware.family, backend.status().available);
+        let backend_available = backend.status().available;
+        let capabilities = hardware::effective_capabilities(hardware.family, backend_available);
 
         let mut events = VecDeque::with_capacity(MAX_EVENT_LOG);
         if let Some(warn) = load.warning {
@@ -367,10 +367,30 @@ impl CoreApp {
             .oem_snapshot
             .as_ref()
             .is_none_or(|o| o.family != hardware.family || o.cpu_brand != hardware.brand_name);
+        let retry_unverified_oem = !needs_oem
+            && backend_available
+            && cfg
+                .oem_snapshot
+                .as_ref()
+                .is_some_and(|o| !o.verified || o.source == OemSnapshotSource::FamilyRatedFallback);
+        let mut oem_snapshot_upgraded = false;
         if needs_oem {
             let snap = safety::capture_oem_snapshot(&mut *backend, &hardware, oem_win_power);
             cfg.oem_snapshot = Some(snap);
             dirty = true;
+        } else if retry_unverified_oem {
+            let windows_power = cfg
+                .oem_snapshot
+                .as_ref()
+                .expect("retry requires an existing OEM snapshot")
+                .windows_power
+                .clone();
+            let snap = safety::capture_oem_snapshot(&mut *backend, &hardware, windows_power);
+            if snap.verified {
+                cfg.oem_snapshot = Some(snap);
+                dirty = true;
+                oem_snapshot_upgraded = true;
+            }
         }
 
         let oem_snapshot = cfg
@@ -379,7 +399,7 @@ impl CoreApp {
             .expect("OEM snapshot is always populated above");
         let before_profiles = cfg.profiles.clone();
         profiles::ensure_builtin_profiles(&mut cfg.profiles, &oem_snapshot, &hardware);
-        if !needs_oem {
+        if !needs_oem && !oem_snapshot_upgraded {
             for profile in before_profiles
                 .iter()
                 .filter(|profile| is_editable_preset(profile))

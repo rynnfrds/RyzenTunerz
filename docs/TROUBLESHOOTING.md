@@ -91,3 +91,41 @@ Or query an isolated `--mock` instance:
 - **Core parking toggle:** Applied through the active Windows power plan's `CPMINCORES` AC and DC indices and restored to the previously read values on release. If another tool changes the active plan while a boost is active, the boost still restores values on the plan it captured.
 - **Restoration scope:** Boost priority, timer, and core parking are restored when focus leaves the matched app, the rule is disabled or deleted, OEM settings are restored, or the daemon exits normally. If the daemon is forcibly terminated, Windows closes handles but cannot restore target priority or power-plan values; reset the game's priority in Task Manager or re-select the power plan if needed.
 - **Foreground only:** A rule's boost is only applied when its matched application is the foreground window. Switching to RyzenTunerz's own window releases the boost as the game loses focus.
+
+---
+
+## 11. RyzenAdj Scheduled Task Reapplies Different Limits
+
+The optional RyzenAdj package can install the scheduled task `\AMD\RyzenAdj` with `installServiceTask.bat`. Its `readjustService.ps1` script monitors `fast_limit` and reacts to AC-line changes. One 6600H configuration uses Fast/Slow/STAPM values of 55/45/40 W on AC and 30/20/15 W on battery, plus its own time and Tctl values. Check the script on your machine for the actual values. Its writes can race with RyzenTunerz and make PM-table readback change between profile writes.
+
+Check whether that task exists, whether it is enabled, and which script it launches:
+
+```powershell
+$task = Get-ScheduledTask -TaskPath '\AMD\' -TaskName 'RyzenAdj' -ErrorAction SilentlyContinue
+$task | Select-Object TaskPath, TaskName, State
+$task.Actions | Format-List Execute, Arguments, WorkingDirectory
+Get-ScheduledTaskInfo -TaskPath '\AMD\' -TaskName 'RyzenAdj' -ErrorAction SilentlyContinue
+```
+
+You can also query it with `schtasks /Query /TN "\AMD\RyzenAdj" /V /FO LIST`. To check for a running RyzenAdj process or script, inspect matching process command lines from an elevated PowerShell window:
+
+```powershell
+Get-CimInstance Win32_Process |
+    Where-Object { $_.CommandLine -match 'readjustService\.ps1|ryzenadj' } |
+    Select-Object ProcessId, Name, CommandLine
+```
+
+If you choose to stop the competing task, disable future starts and stop any running instance.
+
+```powershell
+Disable-ScheduledTask -TaskPath '\AMD\' -TaskName 'RyzenAdj'
+Stop-ScheduledTask -TaskPath '\AMD\' -TaskName 'RyzenAdj'
+```
+
+To remove the task instead, after reviewing its action:
+
+```powershell
+Unregister-ScheduledTask -TaskPath '\AMD\' -TaskName 'RyzenAdj' -Confirm
+```
+
+These commands require permission to manage scheduled tasks. RyzenTunerz does not disable or remove another application's task. After disabling it, apply the profile again and compare requested values with the PM-table readback.

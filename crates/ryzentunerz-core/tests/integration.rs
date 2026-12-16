@@ -1,7 +1,8 @@
 use ryzentunerz_common::{
     AdaptiveConfig, AppRule, ApplyParamStatus, BackendKind, BackendStatus, HotkeyConfig,
-    IpcRequest, IpcResponse, OsdConfig, PowerAutomationConfig, RyzenFamily, SecurityStatus,
-    TuningParams, WatchdogConfig, WindowsPowerConfig, WindowsPowerMode,
+    IpcRequest, IpcResponse, OemSnapshot, OemSnapshotSource, OsdConfig, PowerAutomationConfig,
+    Profile, ProfileKind, RyzenFamily, SecurityStatus, TuningParams, WatchdogConfig,
+    WindowsPowerConfig, WindowsPowerMode,
 };
 use ryzentunerz_core::{
     backend::{
@@ -49,6 +50,39 @@ impl HardwareBackend for SharedMockBackend {
     }
     fn apply_param(&mut self, cmd: TuningParamCommand) -> Result<(), BackendError> {
         self.0.lock().unwrap().apply_param(cmd)
+    }
+}
+
+struct FailFastOnceBackend {
+    inner: MockHardwareBackend,
+    fail_fast_once: bool,
+}
+
+impl HardwareBackend for FailFastOnceBackend {
+    fn kind(&self) -> BackendKind {
+        self.inner.kind()
+    }
+    fn status(&self) -> BackendStatus {
+        self.inner.status()
+    }
+    fn family(&self) -> RyzenFamily {
+        self.inner.family()
+    }
+    fn bios_if_ver(&self) -> Option<i32> {
+        self.inner.bios_if_ver()
+    }
+    fn refresh_table(&mut self) -> Result<(), BackendError> {
+        self.inner.refresh_table()
+    }
+    fn read_pm_telemetry(&self) -> Result<BackendTelemetryReadout, BackendError> {
+        self.inner.read_pm_telemetry()
+    }
+    fn apply_param(&mut self, cmd: TuningParamCommand) -> Result<(), BackendError> {
+        if self.fail_fast_once && matches!(cmd, TuningParamCommand::FastLimitMw(_)) {
+            self.fail_fast_once = false;
+            return Err(BackendError::SmuRejected);
+        }
+        self.inner.apply_param(cmd)
     }
 }
 
@@ -171,6 +205,225 @@ fn integration_hardware_capabilities_and_host_cpuid_safe_read() {
 
     let degraded = hardware::effective_capabilities(RyzenFamily::Rembrandt, false);
     assert!(!degraded.stapm_limit && degraded.windows_power_plan && degraded.windows_power_mode);
+}
+
+#[test]
+fn integration_non_hierarchical_readback_can_be_applied_and_restored() {
+    let dir = TempConfigDir::new("non-hierarchical-readback");
+    let hw = Arc::new(Mutex::new(MockHardwareBackend::with_oem_limits(
+        TuningParams {
+            stapm_limit_mw: Some(44_000),
+            slow_limit_mw: Some(25_000),
+            fast_limit_mw: Some(46_000),
+            tctl_temp_c: Some(95),
+            ..Default::default()
+        },
+    )));
+    let pw = Arc::new(Mutex::new(MockPowerProvider::default()));
+    let mut app = make_test_app(dir.config_file(), Arc::clone(&hw), pw);
+    let tuning = TuningParams {
+        stapm_limit_mw: Some(44_000),
+        slow_limit_mw: Some(47_000),
+        fast_limit_mw: Some(55_000),
+        tctl_temp_c: Some(86),
+        stapm_time_s: Some(50),
+        slow_time_s: Some(45),
+        cpu_boost_hint: Some(ryzentunerz_common::CpuPowerHint::MaxPerformance),
+        ..Default::default()
+    };
+    let (response, _) = app.handle_ipc_request(IpcRequest::ApplyAdHocTuning {
+        tuning,
+        windows_power: WindowsPowerConfig::default(),
+    });
+    assert!(matches!(response, IpcResponse::Status(_)));
+    let report = app.status_snapshot().requested_vs_actual.unwrap();
+    assert!(
+        report
+            .entries
+            .iter()
+            .all(|entry| entry.status == ApplyParamStatus::Applied)
+    );
+    let applied = hw.lock().unwrap().read_current_limits().unwrap();
+    assert_eq!(applied.stapm_limit_mw, Some(44_000));
+    assert_eq!(applied.slow_limit_mw, Some(47_000));
+    assert_eq!(applied.fast_limit_mw, Some(55_000));
+
+    let (response, _) = app.handle_ipc_request(IpcRequest::RestoreOemSettings);
+    assert!(matches!(response, IpcResponse::Status(_)));
+    let restored = hw.lock().unwrap().read_current_limits().unwrap();
+    assert_eq!(restored.stapm_limit_mw, Some(45_000));
+    assert_eq!(restored.slow_limit_mw, Some(45_000));
+    assert_eq!(restored.fast_limit_mw, Some(45_000));
+}
+
+#[test]
+fn integration_missing_peer_readback_blocks_partial_power_write() {
+    let info = MockHardwareBackend::hardware_info();
+    let mut backend = MockHardwareBackend::with_oem_limits(TuningParams {
+        stapm_limit_mw: Some(44_000),
+        fast_limit_mw: Some(46_000),
+        ..Default::default()
+    });
+    let result = safety::apply_safe_tuning(
+        &mut backend,
+        "partial",
+        &TuningParams {
+            stapm_limit_mw: Some(25_000),
+            ..Default::default()
+        },
+        &info,
+        &hardware::effective_capabilities(info.family, true),
+        &Default::default(),
+    );
+    assert!(matches!(
+        result,
+        Err(safety::SafetyError::UnverifiedHierarchy)
+    ));
+    assert!(backend.applied_commands().is_empty());
+}
+
+#[test]
+fn integration_failed_prerequisite_raise_blocks_invalid_follow_up() {
+    let info = MockHardwareBackend::hardware_info();
+    let mut backend = FailFastOnceBackend {
+        inner: MockHardwareBackend::new(),
+        fail_fast_once: true,
+    };
+    let report = safety::apply_safe_tuning(
+        &mut backend,
+        "failed-prerequisite",
+        &TuningParams {
+            slow_limit_mw: Some(70_000),
+            fast_limit_mw: Some(80_000),
+            tctl_temp_c: Some(85),
+            ..Default::default()
+        },
+        &info,
+        &hardware::effective_capabilities(info.family, true),
+        &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        report.entries[0].status,
+        ApplyParamStatus::RejectedByFirmware
+    );
+    assert_eq!(report.entries[1].status, ApplyParamStatus::Failed);
+    assert_eq!(report.entries[2].status, ApplyParamStatus::Applied);
+    assert_eq!(
+        backend.inner.applied_commands(),
+        &[TuningParamCommand::TctlTempC(85)]
+    );
+}
+
+fn fallback_snapshot(info: &ryzentunerz_common::HardwareInfo) -> OemSnapshot {
+    OemSnapshot {
+        captured_at_unix_s: 123,
+        cpu_brand: info.brand_name.clone(),
+        family: info.family,
+        source: OemSnapshotSource::FamilyRatedFallback,
+        tuning: TuningParams {
+            stapm_limit_mw: Some(30_000),
+            slow_limit_mw: Some(35_000),
+            fast_limit_mw: Some(40_000),
+            ..Default::default()
+        },
+        windows_power: WindowsPowerConfig::default(),
+        verified: false,
+    }
+}
+
+#[test]
+fn integration_matching_fallback_snapshot_is_kept_when_readback_is_invalid() {
+    let dir = TempConfigDir::new("fallback-retained");
+    let info = MockHardwareBackend::hardware_info();
+    let fallback = fallback_snapshot(&info);
+    let mut load = config::load_config(&dir.config_file());
+    load.config.oem_snapshot = Some(fallback.clone());
+    profiles::ensure_builtin_profiles(&mut load.config.profiles, &fallback, &info);
+    let backend = Arc::new(Mutex::new(MockHardwareBackend::with_oem_limits(
+        TuningParams {
+            stapm_limit_mw: Some(44_000),
+            slow_limit_mw: Some(25_000),
+            fast_limit_mw: Some(46_000),
+            ..Default::default()
+        },
+    )));
+    let app = CoreApp::with_providers(
+        true,
+        dir.config_file(),
+        load,
+        info,
+        SecurityStatus::default(),
+        Box::new(SharedMockBackend(backend)),
+        Box::new(SharedMockPower(Arc::new(Mutex::new(
+            MockPowerProvider::default(),
+        )))),
+    )
+    .unwrap();
+
+    assert_eq!(app.config().oem_snapshot.as_ref(), Some(&fallback));
+}
+
+#[test]
+fn integration_matching_fallback_snapshot_upgrades_and_preserves_custom_profile() {
+    let dir = TempConfigDir::new("fallback-upgrade");
+    let info = MockHardwareBackend::hardware_info();
+    let mut fallback = fallback_snapshot(&info);
+    fallback.windows_power.max_processor_state = Some(80);
+    let mut load = config::load_config(&dir.config_file());
+    load.config.oem_snapshot = Some(fallback.clone());
+    profiles::ensure_builtin_profiles(&mut load.config.profiles, &fallback, &info);
+    let custom = Profile {
+        id: "my_custom".into(),
+        name: "My Custom".into(),
+        kind: ProfileKind::Custom,
+        description: "User profile".into(),
+        tuning: TuningParams {
+            stapm_limit_mw: Some(25_000),
+            slow_limit_mw: Some(30_000),
+            fast_limit_mw: Some(35_000),
+            ..Default::default()
+        },
+        windows_power: WindowsPowerConfig::default(),
+        is_builtin: false,
+    };
+    load.config.profiles.push(custom.clone());
+    let backend = MockHardwareBackend::with_oem_limits(TuningParams {
+        stapm_limit_mw: Some(45_000),
+        slow_limit_mw: Some(54_000),
+        fast_limit_mw: Some(65_000),
+        tctl_temp_c: Some(95),
+        ..Default::default()
+    });
+    let app = CoreApp::with_providers(
+        true,
+        dir.config_file(),
+        load,
+        info,
+        SecurityStatus::default(),
+        Box::new(backend),
+        Box::new(MockPowerProvider::default()),
+    )
+    .unwrap();
+
+    let snapshot = app.config().oem_snapshot.as_ref().unwrap();
+    assert!(snapshot.verified);
+    assert_eq!(snapshot.source, OemSnapshotSource::HardwarePmTable);
+    assert_eq!(snapshot.tuning.stapm_limit_mw, Some(45_000));
+    assert_eq!(snapshot.tuning.slow_limit_mw, Some(54_000));
+    assert_eq!(snapshot.tuning.fast_limit_mw, Some(65_000));
+    assert_eq!(snapshot.windows_power, fallback.windows_power);
+    assert_eq!(
+        profiles::find_profile(&app.config().profiles, "my_custom"),
+        Some(&custom)
+    );
+    assert_eq!(
+        profiles::find_profile(&app.config().profiles, "performance")
+            .unwrap()
+            .tuning
+            .stapm_limit_mw,
+        Some(51_750)
+    );
 }
 
 #[test]

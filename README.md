@@ -16,13 +16,14 @@ It replaces heavy managed/browser-hosted runtimes (Electron, WebView2, `.NET`) w
 - **Hardware Capability Detection (`hardware`):** Native x86_64 `CPUID` detection matching RyzenAdj `v0.19.0` family tables (`Raven` through `FireRange`, with primary verification on `Rembrandt`), hybrid GPU detection (iGPU vs dGPU), and pre-flight Windows security diagnostics (token elevation, VBS/HVCI registry status, PawnIO service status, and `libryzenadj.dll` discovery).
 - **Safety-First Hardware Tuning (`safety` & `backend`):**
   - Dynamically loads `libryzenadj.dll` (`LGPL-3.0`) at runtime (with `ryzenadj.exe` CLI fallback or safe `PowerOnly` degradation when absent/blocked).
-  - Enforces strict bounds and `STAPM <= Slow PPT <= Fast PPT` hierarchy checks (requiring verified peer limits on partial writes).
+  - Enforces family-specific bounds and `STAPM <= Slow PPT <= Fast PPT` hierarchy checks, refreshing PM-table readback before each power-limit write.
   - Distinguishes **Requested vs Actual Applied** limits via post-apply PM table readback (`Applied`, `ClampedByFirmware`, `RejectedByFirmware`, `Unsupported`, `SkippedNoConsent`).
-  - Captures an initial **OEM Baseline Snapshot** (preserving separate AC and DC Windows processor settings) and provides one-click **Restore OEM Settings**.
+  - Captures an initial **OEM Baseline Snapshot** with separate AC and DC Windows processor settings. At startup, verified PM-table limits can replace a matching fallback baseline. **Restore OEM Settings** uses the saved baseline.
   - Gates voltage/frequency overrides (**Curve Optimizer all-core**, **iGPU clock**, and **iGPU/FCLK min-max clock ranges**) behind explicit user consent.
   - Exposes capability-gated **VRM current limits (TDC/EDC VDD and SoC)**, **APU/dGPU skin temperature limits**, **SMU CPU power hints**, and **min/max iGPU and FCLK clock ranges** where RyzenAdj supports the detected family. Clock ranges report `NotVerified` because no PM readback exists.
   - Detects BIOS/EC resets after sleep/suspend (`WM_POWERBROADCAST`) and automatically re-applies verified limits when enabled.
 - **OEM-Relative Performance Profiles (`profiles`):** Built-in presets (`OEM Default`, `Eco`, `Balanced`, `Performance`, `Gaming`) scale dynamically relative to your hardware's OEM baseline rather than hardcoding one universal TDP. Supports full Custom profile CRUD, duplication, and TOML import/export.
+- **Ryzen 5 6600H reference bounds.** Rembrandt STAPM is capped at 54 W and Tctl at 95 °C. Fast and Slow PPT share a separate 90 W software ceiling. [Hardware Compatibility](docs/HARDWARE_COMPATIBILITY.md)
 - **Separate Windows Power Plan & Power Mode (`power`):** Explicitly separates traditional Windows Power Plans (`PowerGetActiveScheme` / `PowerSetActiveScheme`, AC/DC `PROCBSTMODE`, `PROCTHROTTLEMIN`, `PROCTHROTTLEMAX`, `PROCFREQMAX`, `CPMINCORES`) from the Windows 10/11 Power Mode overlay slider (`PowerGetEffectiveOverlayScheme` / `PowerSetActiveOverlayScheme`). Optional per-profile **CPU max frequency** and **minimum unparked cores** are read back and included in OEM restore.
 - **Event-Driven Per-App Profiles (`events`):** Uses `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` and `QueryFullProcessImageNameW` (zero polling, zero process injection) with priority-ordered rules and automatic previous-profile restoration when switching away. Rules can optionally apply a temporary **Game Boost** (process priority, temporary core parking disable through `CPMINCORES`, and a 1 ms timer request) while the matched app is focused and restore it on focus loss or normal daemon exit.
 - **Optional Adaptive Performance (`adaptive`):** Disabled by default (stopping background telemetry completely when off). When enabled, applies bounded STAPM adjustments using thermal hysteresis, CPU load hysteresis, cooldowns, AC/DC policy, discrete GPU headroom yielding, and an independent timer deadline.
@@ -87,6 +88,7 @@ RyzenTunerz itself is dual-licensed under **MIT OR Apache-2.0** (see [LICENSE](L
 
 Architectural inspiration and upstream references studied during development:
 - [FlyGoat/RyzenAdj](https://github.com/FlyGoat/RyzenAdj) (`LGPL-3.0`) — CPUID family table, `ryzenadj.h` v0.19.0 ABI, SMU capability matrix; loaded dynamically at runtime when supplied by the user.
+- [CPU-Monkey Ryzen 5 6600H](https://www.cpu-monkey.com/en/cpu-amd_ryzen_5_6600h) — primary-target reference specifications documented in [HARDWARE_COMPATIBILITY.md](docs/HARDWARE_COMPATIBILITY.md).
 - [simosako/powermode-tray](https://github.com/simosako/powermode-tray) (`Apache-2.0`) — dynamic `powrprof.dll` Power Mode overlay resolution.
 - [JamesCJ60/Universal-x86-Tuning-Utility](https://github.com/JamesCJ60/Universal-x86-Tuning-Utility) (`GPL-3.0`) — conceptual comparison for presets and adaptive workflows.
 - [microsoft/windows-rs](https://github.com/microsoft/windows-rs) (`MIT OR Apache-2.0`) — `windows-sys` bindings.

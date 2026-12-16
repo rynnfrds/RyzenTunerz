@@ -441,7 +441,7 @@ impl Workspace {
                             "Max CPU temp (°C)",
                             "Tctl Temperature Limit: CPU die thermal ceiling where the processor scales power and clocks down.",
                             &mut t.tctl_temp_c,
-                            MIN_TCTL_TEMP_C..=MAX_TCTL_TEMP_C,
+                            MIN_TCTL_TEMP_C..=family.max_safe_tctl_temp_c(),
                             80,
                             active && c.tctl_temp,
                         );
