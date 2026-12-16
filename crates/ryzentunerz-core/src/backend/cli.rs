@@ -18,6 +18,16 @@ fn argument(cmd: TuningParamCommand) -> String {
         TctlTempC(v) => format!("--tctl-temp={v}"),
         StapmTimeS(v) => format!("--stapm-time={v}"),
         SlowTimeS(v) => format!("--slow-time={v}"),
+        VrmCurrentMa(v) => format!("--vrm-current={v}"),
+        VrmMaxCurrentMa(v) => format!("--vrmmax-current={v}"),
+        VrmSocCurrentMa(v) => format!("--vrmsoc-current={v}"),
+        VrmSocMaxCurrentMa(v) => format!("--vrmsocmax-current={v}"),
+        ApuSkinTempC(v) => format!("--apu-skin-temp={v}"),
+        DgpuSkinTempC(v) => format!("--dgpu-skin-temp={v}"),
+        MinGfxClkMhz(v) => format!("--min-gfxclk={v}"),
+        MaxGfxClkMhz(v) => format!("--max-gfxclk={v}"),
+        MinFclkMhz(v) => format!("--min-fclk-frequency={v}"),
+        MaxFclkMhz(v) => format!("--max-fclk-frequency={v}"),
         GfxClkMhz(v) => format!("--gfx-clk={v}"),
         CoAllCoreEncoded(v) => format!("--set-coall={v}"),
         PowerSaving => "--power-saving".into(),
@@ -66,6 +76,13 @@ struct Info {
     version: Option<u32>,
 }
 
+fn parse_current_limit(value: f32) -> Option<u32> {
+    // RyzenAdj's PM table prints amperes. Also accept already-normalized mA
+    // output, which is at least four digits for a writable limit.
+    let scale = if value < 1000. { 1000. } else { 1. };
+    rounded_limit(Some(value), scale)
+}
+
 fn parse_info(text: &str) -> Result<Info, BackendError> {
     let mut info = Info::default();
     let t = &mut info.sample.telemetry;
@@ -98,6 +115,12 @@ fn parse_info(text: &str) -> Result<Info, BackendError> {
             "THM VALUE CORE" => t.tctl_temp_c = v,
             "StapmTimeConst" => stapm = v,
             "SlowPPTTimeConst" => slow = v,
+            "TDC LIMIT VDD" => info.sample.limits.vrm_current_ma = parse_current_limit(value),
+            "EDC LIMIT VDD" => info.sample.limits.vrmmax_current_ma = parse_current_limit(value),
+            "TDC LIMIT SOC" => info.sample.limits.vrmsoc_current_ma = parse_current_limit(value),
+            "EDC LIMIT SOC" => info.sample.limits.vrmsocmax_current_ma = parse_current_limit(value),
+            "STT LIMIT APU" => info.sample.limits.apu_skin_temp_c = rounded_limit(v, 1.),
+            "STT LIMIT dGPU" => info.sample.limits.dgpu_skin_temp_c = rounded_limit(v, 1.),
             _ => {}
         }
     }
@@ -237,6 +260,59 @@ mod tests {
             apply_args(TuningParamCommand::PowerSaving),
             ["-i".to_owned(), "--power-saving".to_owned()]
         );
+    }
+
+    #[test]
+    fn parses_vrm_and_skin_limits() {
+        let limits = parse_info(
+            "| STAPM LIMIT | 45 |\n\
+             | TDC LIMIT VDD | 33.25 |\n\
+             | TDC LIMIT SOC | 12500 |\n\
+             | EDC LIMIT VDD | 50 |\n\
+             | EDC LIMIT SOC | 20 |\n\
+             | STT LIMIT APU | 44.6 |\n\
+             | STT LIMIT dGPU | 55 |",
+        )
+        .unwrap()
+        .sample
+        .limits;
+        assert_eq!(limits.vrm_current_ma, Some(33_250));
+        assert_eq!(limits.vrmsoc_current_ma, Some(12_500));
+        assert_eq!(limits.vrmmax_current_ma, Some(50_000));
+        assert_eq!(limits.vrmsocmax_current_ma, Some(20_000));
+        assert_eq!(limits.apu_skin_temp_c, Some(45));
+        assert_eq!(limits.dgpu_skin_temp_c, Some(55));
+
+        let invalid = parse_info(
+            "| STAPM LIMIT | 45 |\n| TDC LIMIT VDD | nan |\n\
+             | STT LIMIT APU | -1 |\n| STT LIMIT dGPU | invalid |",
+        )
+        .unwrap()
+        .sample
+        .limits;
+        assert_eq!(invalid.vrm_current_ma, None);
+        assert_eq!(invalid.vrmsoc_current_ma, None);
+        assert_eq!(invalid.apu_skin_temp_c, None);
+        assert_eq!(invalid.dgpu_skin_temp_c, None);
+    }
+
+    #[test]
+    fn maps_vrm_skin_and_clock_flags() {
+        use TuningParamCommand::*;
+        for (cmd, flag) in [
+            (VrmCurrentMa(30000), "--vrm-current=30000"),
+            (VrmMaxCurrentMa(50000), "--vrmmax-current=50000"),
+            (VrmSocCurrentMa(15000), "--vrmsoc-current=15000"),
+            (VrmSocMaxCurrentMa(20000), "--vrmsocmax-current=20000"),
+            (ApuSkinTempC(45), "--apu-skin-temp=45"),
+            (DgpuSkinTempC(45), "--dgpu-skin-temp=45"),
+            (MinGfxClkMhz(400), "--min-gfxclk=400"),
+            (MaxGfxClkMhz(1500), "--max-gfxclk=1500"),
+            (MinFclkMhz(400), "--min-fclk-frequency=400"),
+            (MaxFclkMhz(1200), "--max-fclk-frequency=1200"),
+        ] {
+            assert_eq!(apply_args(cmd), ["-i", flag]);
+        }
     }
 
     #[test]

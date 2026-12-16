@@ -179,11 +179,25 @@ pub fn hardware_capabilities(family: RyzenFamily) -> Capabilities {
         curve_optimizer_per_core: co,
         power_saving_hint: hints,
         max_performance_hint: hints,
+        vrm_current_limits: supported,
+        skin_temp_limits: matches!(
+            family,
+            Renoir
+                | Lucienne
+                | Cezanne
+                | VanGogh
+                | Rembrandt
+                | Mendocino
+                | Phoenix
+                | HawkPoint
+                | StrixPoint
+        ),
+        igpu_clock_range: early || family == Lucienne,
+        fclk_clock_range: early,
         cpu_boost_mode: true,
         windows_power_plan: true,
         windows_power_mode: true,
         notes: Vec::new(),
-        ..Default::default()
     };
     if !supported {
         caps.notes
@@ -423,6 +437,49 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn gates_vrm_skin_and_clock_ranges_by_ryzenadj_dispatch() {
+        for (family, vrm, skin, gfx, fclk) in [
+            (Raven, true, false, true, true),
+            (Picasso, true, false, true, true),
+            (Dali, true, false, true, true),
+            (Renoir, true, true, false, false),
+            (Lucienne, true, true, true, false),
+            (Cezanne, true, true, false, false),
+            (VanGogh, true, true, false, false),
+            (Rembrandt, true, true, false, false),
+            (Mendocino, true, true, false, false),
+            (Phoenix, true, true, false, false),
+            (HawkPoint, true, true, false, false),
+            (DragonRange, true, false, false, false),
+            (KrackanPoint, true, false, false, false),
+            (StrixPoint, true, true, false, false),
+            (StrixHalo, true, false, false, false),
+            (FireRange, true, false, false, false),
+            (Unsupported, false, false, false, false),
+            (NonAmd, false, false, false, false),
+        ] {
+            let c = effective_capabilities(family, true);
+            assert_eq!(
+                (
+                    c.vrm_current_limits,
+                    c.skin_temp_limits,
+                    c.igpu_clock_range,
+                    c.fclk_clock_range
+                ),
+                (vrm, skin, gfx, fclk),
+                "{family:?}"
+            );
+            let c = effective_capabilities(family, false);
+            assert!(
+                !c.vrm_current_limits
+                    && !c.skin_temp_limits
+                    && !c.igpu_clock_range
+                    && !c.fclk_clock_range
+            );
+        }
+    }
+
     #[test]
     fn distinguishes_hybrid_graphics() {
         use GpuVendor::*;

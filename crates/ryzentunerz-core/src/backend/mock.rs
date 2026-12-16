@@ -10,6 +10,8 @@ pub struct MockHardwareBackend {
     pub simulate_firmware_clamp_mw: Option<u32>,
     #[cfg(test)]
     pub(crate) next_write_error: Option<BackendError>,
+    #[cfg(test)]
+    pub(crate) simulate_firmware_clamp_ma: Option<u32>,
 }
 
 impl Default for MockHardwareBackend {
@@ -70,6 +72,8 @@ impl MockHardwareBackend {
             simulate_firmware_clamp_mw: None,
             #[cfg(test)]
             next_write_error: None,
+            #[cfg(test)]
+            simulate_firmware_clamp_ma: None,
             telemetry: TelemetrySnapshot {
                 source: TelemetrySource::Mock,
                 ac_online: true,
@@ -167,6 +171,11 @@ impl HardwareBackend for MockHardwareBackend {
             return Err(error);
         }
         let cap = |v: u32| Some(v.min(self.simulate_firmware_clamp_mw.unwrap_or(u32::MAX)));
+        let vrm = |v: u32| {
+            #[cfg(test)]
+            let v = v.min(self.simulate_firmware_clamp_ma.unwrap_or(u32::MAX));
+            Some(v)
+        };
         match cmd {
             StapmLimitMw(v) => self.current.stapm_limit_mw = cap(v),
             SlowLimitMw(v) => self.current.slow_limit_mw = cap(v),
@@ -174,6 +183,16 @@ impl HardwareBackend for MockHardwareBackend {
             TctlTempC(v) => self.current.tctl_temp_c = Some(v),
             StapmTimeS(v) => self.current.stapm_time_s = Some(v),
             SlowTimeS(v) => self.current.slow_time_s = Some(v),
+            VrmCurrentMa(v) => self.current.vrm_current_ma = vrm(v),
+            VrmMaxCurrentMa(v) => self.current.vrmmax_current_ma = vrm(v),
+            VrmSocCurrentMa(v) => self.current.vrmsoc_current_ma = vrm(v),
+            VrmSocMaxCurrentMa(v) => self.current.vrmsocmax_current_ma = vrm(v),
+            ApuSkinTempC(v) => self.current.apu_skin_temp_c = Some(v),
+            DgpuSkinTempC(v) => self.current.dgpu_skin_temp_c = Some(v),
+            MinGfxClkMhz(v) => self.current.min_gfxclk_mhz = Some(v),
+            MaxGfxClkMhz(v) => self.current.max_gfxclk_mhz = Some(v),
+            MinFclkMhz(v) => self.current.min_fclk_mhz = Some(v),
+            MaxFclkMhz(v) => self.current.max_fclk_mhz = Some(v),
             GfxClkMhz(v) => self.current.igpu_clock_mhz = Some(v),
             CoAllCoreEncoded(v) => {
                 if self.reject_coall || !(v == 0 || (0xfffe2..=0xfffff).contains(&v)) {
@@ -192,6 +211,40 @@ impl HardwareBackend for MockHardwareBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stores_vrm_skin_and_clock_commands() {
+        use TuningParamCommand::*;
+        let mut mock = MockHardwareBackend::new();
+        let mut expected = mock.read_current_limits().unwrap();
+        let commands = [
+            VrmCurrentMa(30000),
+            VrmMaxCurrentMa(50000),
+            VrmSocCurrentMa(15000),
+            VrmSocMaxCurrentMa(20000),
+            ApuSkinTempC(45),
+            DgpuSkinTempC(45),
+            MinGfxClkMhz(400),
+            MaxGfxClkMhz(1500),
+            MinFclkMhz(400),
+            MaxFclkMhz(1200),
+        ];
+        for cmd in commands {
+            mock.apply_param(cmd).unwrap();
+        }
+        expected.vrm_current_ma = Some(30000);
+        expected.vrmmax_current_ma = Some(50000);
+        expected.vrmsoc_current_ma = Some(15000);
+        expected.vrmsocmax_current_ma = Some(20000);
+        expected.apu_skin_temp_c = Some(45);
+        expected.dgpu_skin_temp_c = Some(45);
+        expected.min_gfxclk_mhz = Some(400);
+        expected.max_gfxclk_mhz = Some(1500);
+        expected.min_fclk_mhz = Some(400);
+        expected.max_fclk_mhz = Some(1200);
+        assert_eq!(mock.read_current_limits().unwrap(), expected);
+        assert_eq!(mock.applied_commands(), commands);
+    }
     #[test]
     fn mock_selection_precedes_discovery() {
         let backend = create_backend(true, &HardwareInfo::default(), &SecurityStatus::default());
