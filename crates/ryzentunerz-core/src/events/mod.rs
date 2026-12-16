@@ -9,11 +9,20 @@ pub use win32::*;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SystemEvent {
-    AcPowerChanged { ac_online: bool },
+    AcPowerChanged {
+        ac_online: bool,
+    },
+    BatteryPercentageChanged {
+        percent: u8,
+    },
     Suspend,
     Resume,
     PowerModeChanged,
-    ForegroundAppChanged { exe_name: String, full_path: String },
+    ForegroundAppChanged {
+        pid: u32,
+        exe_name: String,
+        full_path: String,
+    },
 }
 
 /// Higher priority wins. On ties keep the first rule in configuration order.

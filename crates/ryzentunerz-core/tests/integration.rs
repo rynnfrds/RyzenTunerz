@@ -1,6 +1,7 @@
 use ryzentunerz_common::{
-    AdaptiveConfig, AppRule, ApplyParamStatus, BackendKind, BackendStatus, IpcRequest, IpcResponse,
-    RyzenFamily, SecurityStatus, TuningParams, WindowsPowerConfig, WindowsPowerMode,
+    AdaptiveConfig, AppRule, ApplyParamStatus, BackendKind, BackendStatus, HotkeyConfig,
+    IpcRequest, IpcResponse, OsdConfig, PowerAutomationConfig, RyzenFamily, SecurityStatus,
+    TuningParams, WatchdogConfig, WindowsPowerConfig, WindowsPowerMode,
 };
 use ryzentunerz_core::{
     backend::{
@@ -318,6 +319,7 @@ fn integration_per_app_priority_override_and_restore() {
     });
 
     app.handle_system_event(SystemEvent::ForegroundAppChanged {
+        pid: 1234,
         exe_name: "Game.exe".into(),
         full_path: r"d:\games\game.EXE".into(),
     });
@@ -330,6 +332,7 @@ fn integration_per_app_priority_override_and_restore() {
 
     // Switching focus to unrelated desktop app restores Balanced
     app.handle_system_event(SystemEvent::ForegroundAppChanged {
+        pid: 1235,
         exe_name: "notepad.exe".into(),
         full_path: r"C:\Windows\notepad.exe".into(),
     });
@@ -727,4 +730,337 @@ fn integration_mock_mode_without_explicit_config_stays_in_memory() {
     });
     assert!(matches!(resp, IpcResponse::Status(_)));
     assert_eq!(app.effective_profile_id(), "eco");
+}
+
+#[test]
+fn power_automation_switches_base_profile_without_interrupting_app_override() {
+    let dir = TempConfigDir::new("power-automation");
+    let hw = Arc::new(Mutex::new(MockHardwareBackend::default()));
+    let pw = Arc::new(Mutex::new(MockPowerProvider::default()));
+    let mut app = make_test_app(dir.config_file(), Arc::clone(&hw), pw);
+    let (response, _) = app.handle_ipc_request(IpcRequest::SetPowerAutomation {
+        config: PowerAutomationConfig {
+            auto_switch_enabled: true,
+            dc_profile_id: Some("balanced".into()),
+            ..Default::default()
+        },
+    });
+    let IpcResponse::Status(status) = response else {
+        panic!("expected status: {response:?}");
+    };
+    assert_eq!(status.active_profile_id, "performance");
+
+    app.handle_system_event(SystemEvent::AcPowerChanged { ac_online: false });
+    assert_eq!(app.effective_profile_id(), "balanced");
+    app.handle_ipc_request(IpcRequest::ApplyProfile {
+        profile_id: "eco".into(),
+    });
+    app.handle_system_event(SystemEvent::AcPowerChanged { ac_online: false });
+    assert_eq!(app.effective_profile_id(), "eco");
+
+    let (response, _) = app.handle_ipc_request(IpcRequest::UpsertAppRule {
+        rule: AppRule {
+            id: "game".into(),
+            name: "Game".into(),
+            exe_pattern: "game.exe".into(),
+            profile_id: "gaming".into(),
+            ..Default::default()
+        },
+    });
+    assert!(matches!(response, IpcResponse::Status(_)));
+    app.handle_foreground_app_changed("game.exe", r"C:\Games\game.exe");
+    assert_eq!(app.effective_profile_id(), "gaming");
+    let applied = hw.lock().unwrap().applied_commands().len();
+
+    app.handle_system_event(SystemEvent::AcPowerChanged { ac_online: true });
+    assert_eq!(app.effective_profile_id(), "gaming");
+    assert_eq!(
+        app.active_app_override().unwrap().previous_profile_id,
+        "performance"
+    );
+    assert_eq!(hw.lock().unwrap().applied_commands().len(), applied);
+    assert_eq!(
+        config::load_config(&dir.config_file())
+            .config
+            .active_profile_id,
+        "performance"
+    );
+
+    app.handle_foreground_app_changed("notepad.exe", r"C:\Windows\notepad.exe");
+    assert_eq!(app.effective_profile_id(), "performance");
+    assert!(app.active_app_override().is_none());
+}
+
+#[test]
+fn low_battery_automation_overrides_app_and_rearms_at_five_points_or_on_ac() {
+    let dir = TempConfigDir::new("low-battery");
+    let hw = Arc::new(Mutex::new(MockHardwareBackend::default()));
+    let pw = Arc::new(Mutex::new(MockPowerProvider::default()));
+    let mut app = make_test_app(dir.config_file(), hw, pw);
+    app.handle_system_event(SystemEvent::AcPowerChanged { ac_online: false });
+    app.handle_system_event(SystemEvent::BatteryPercentageChanged { percent: 20 });
+    let (response, _) = app.handle_ipc_request(IpcRequest::UpsertAppRule {
+        rule: AppRule {
+            id: "game".into(),
+            name: "Game".into(),
+            exe_pattern: "game.exe".into(),
+            profile_id: "gaming".into(),
+            ..Default::default()
+        },
+    });
+    assert!(matches!(response, IpcResponse::Status(_)));
+    app.handle_foreground_app_changed("game.exe", r"C:\Games\game.exe");
+    assert!(app.active_app_override().is_some());
+
+    app.handle_ipc_request(IpcRequest::SetPowerAutomation {
+        config: PowerAutomationConfig {
+            auto_switch_enabled: true,
+            dc_profile_id: Some("balanced".into()),
+            low_battery_enabled: true,
+            ..Default::default()
+        },
+    });
+    assert_eq!(app.effective_profile_id(), "eco");
+    assert!(app.active_app_override().is_none());
+    assert_eq!(app.status_snapshot().power.battery_percent, Some(20));
+
+    let trigger_count = |app: &CoreApp| {
+        app.status_snapshot()
+            .recent_events
+            .iter()
+            .filter(|event| {
+                event.category == "power_automation" && event.message.starts_with("Low battery")
+            })
+            .count()
+    };
+    for percent in [19, 24, 20] {
+        app.handle_system_event(SystemEvent::BatteryPercentageChanged { percent });
+    }
+    assert_eq!(trigger_count(&app), 1);
+    for percent in [25, 20] {
+        app.handle_system_event(SystemEvent::BatteryPercentageChanged { percent });
+    }
+    assert_eq!(trigger_count(&app), 2);
+
+    app.handle_system_event(SystemEvent::AcPowerChanged { ac_online: true });
+    app.handle_system_event(SystemEvent::BatteryPercentageChanged { percent: 19 });
+    assert_eq!(app.effective_profile_id(), "performance");
+    assert_eq!(trigger_count(&app), 2);
+    app.handle_system_event(SystemEvent::AcPowerChanged { ac_online: false });
+    assert_eq!(app.effective_profile_id(), "eco");
+    assert_eq!(trigger_count(&app), 3);
+}
+
+#[test]
+fn watchdog_reapplies_profiles_and_ad_hoc_limits_only_after_drift() {
+    let dir = TempConfigDir::new("watchdog");
+    let hw = Arc::new(Mutex::new(MockHardwareBackend::default()));
+    let pw = Arc::new(Mutex::new(MockPowerProvider::default()));
+    let mut app = make_test_app(dir.config_file(), Arc::clone(&hw), pw);
+    let current_limit = || {
+        hw.lock()
+            .unwrap()
+            .read_current_limits()
+            .unwrap()
+            .stapm_limit_mw
+    };
+    let (response, _) = app.handle_ipc_request(IpcRequest::ApplyProfile {
+        profile_id: "eco".into(),
+    });
+    assert!(matches!(response, IpcResponse::Status(_)));
+    let eco_limit = current_limit();
+    hw.lock().unwrap().simulate_sleep_reset();
+    assert_ne!(current_limit(), eco_limit);
+    assert!(!app.run_watchdog_check());
+
+    let (response, _) = app.handle_ipc_request(IpcRequest::SetWatchdogConfig {
+        config: WatchdogConfig {
+            enabled: true,
+            interval_s: 1,
+        },
+    });
+    let IpcResponse::Status(status) = response else {
+        panic!("expected watchdog status: {response:?}");
+    };
+    assert_eq!(status.config.watchdog.interval_s, 5);
+    assert!(app.run_watchdog_check());
+    assert_eq!(current_limit(), eco_limit);
+
+    let (response, _) = app.handle_ipc_request(IpcRequest::ApplyAdHocTuning {
+        tuning: TuningParams {
+            stapm_limit_mw: Some(28_000),
+            ..Default::default()
+        },
+        windows_power: WindowsPowerConfig::default(),
+    });
+    assert!(matches!(response, IpcResponse::Status(_)));
+    hw.lock().unwrap().simulate_sleep_reset();
+    assert!(app.run_watchdog_check());
+    assert_eq!(current_limit(), Some(28_000));
+    let recovered = app.status_snapshot().recent_events;
+    assert_eq!(
+        recovered.last().unwrap().message,
+        "Watchdog detected EC/firmware limit drift; re-applied limits"
+    );
+    assert!(!app.run_watchdog_check());
+    assert_eq!(app.status_snapshot().recent_events, recovered);
+}
+
+#[test]
+fn full_config_backup_persists_normalized_values_and_preserves_host_settings() {
+    let dir = TempConfigDir::new("config-backup");
+    let hw = Arc::new(Mutex::new(MockHardwareBackend::default()));
+    let pw = Arc::new(Mutex::new(MockPowerProvider::default()));
+    let mut app = make_test_app(dir.config_file(), Arc::clone(&hw), Arc::clone(&pw));
+    app.handle_ipc_request(IpcRequest::DuplicateProfile {
+        source_id: "eco".into(),
+        new_name: "Quiet Backup".into(),
+    });
+    let mut eco = profiles::find_profile(&app.config().profiles, "eco")
+        .unwrap()
+        .clone();
+    eco.name = "Eco Backup".into();
+    assert!(matches!(
+        app.handle_ipc_request(IpcRequest::UpsertProfile { profile: eco })
+            .0,
+        IpcResponse::Status(_)
+    ));
+    app.handle_ipc_request(IpcRequest::GrantConsent {
+        curve_optimizer: Some(true),
+        igpu_clock: None,
+    });
+    app.handle_ipc_request(IpcRequest::SetHotkeyConfig {
+        config: HotkeyConfig {
+            profile_eco: None,
+            toggle_osd: Some("  Win+O ".into()),
+            ..Default::default()
+        },
+    });
+
+    let original = app.config().clone();
+    assert!(original.consent.curve_optimizer_accepted);
+    assert_eq!(original.hotkeys.toggle_osd.as_deref(), Some("Win+O"));
+    let (response, _) = app.handle_ipc_request(IpcRequest::ExportFullConfigToml);
+    let IpcResponse::ExportedConfigToml { toml_content } = response else {
+        panic!("expected TOML export: {response:?}");
+    };
+    let (response, _) = app.handle_ipc_request(IpcRequest::ImportFullConfigToml {
+        toml_content: toml_content.clone(),
+    });
+    assert!(matches!(response, IpcResponse::Status(_)));
+    assert_eq!(app.config(), &original);
+    let reopened = make_test_app(dir.config_file(), hw, pw);
+    assert_eq!(reopened.config(), &original);
+
+    let mut imported: ryzentunerz_common::RyzenTunerzConfig =
+        toml::from_str(&toml_content).unwrap();
+    imported.oem_snapshot.as_mut().unwrap().cpu_brand = "Foreign CPU".into();
+    imported.consent.curve_optimizer_accepted = false;
+    imported.consent.igpu_clock_accepted = true;
+    imported.active_profile_id = "missing".into();
+    imported.power_automation.ac_profile_id = Some("missing".into());
+    imported.profiles.retain(|profile| !profile.is_builtin);
+    let (response, _) = app.handle_ipc_request(IpcRequest::ImportFullConfigToml {
+        toml_content: toml::to_string_pretty(&imported).unwrap(),
+    });
+    assert!(matches!(response, IpcResponse::Status(_)));
+    assert_eq!(app.config().oem_snapshot, original.oem_snapshot);
+    assert_eq!(app.config().consent, original.consent);
+    assert_eq!(app.config().active_profile_id, "oem_default");
+    assert_eq!(app.config().power_automation.ac_profile_id, None);
+    assert!(
+        profiles::find_profile(&app.config().profiles, "eco")
+            .unwrap()
+            .is_builtin
+    );
+    assert_eq!(
+        config::load_config(&dir.config_file()).config,
+        *app.config()
+    );
+
+    imported.profiles[0].tuning.stapm_limit_mw = Some(u32::MAX);
+    let before = app.config().clone();
+    let (response, _) = app.handle_ipc_request(IpcRequest::ImportFullConfigToml {
+        toml_content: toml::to_string_pretty(&imported).unwrap(),
+    });
+    assert!(matches!(response, IpcResponse::Error { code, .. } if code == "invalid_tuning"));
+    assert_eq!(app.config(), &before);
+    assert_eq!(config::load_config(&dir.config_file()).config, before);
+}
+
+#[test]
+fn full_config_backup_rejects_elevated_backend_paths_outside_exe_dir() {
+    let dir = TempConfigDir::new("config-path");
+    let path = dir.config_file();
+    let mut app = CoreApp::with_providers(
+        true,
+        path.clone(),
+        config::load_config(&path),
+        MockHardwareBackend::hardware_info(),
+        SecurityStatus {
+            is_elevated: true,
+            ..Default::default()
+        },
+        Box::new(MockHardwareBackend::default()),
+        Box::new(MockPowerProvider::default()),
+    )
+    .unwrap();
+    let dll = dir.path.join("libryzenadj.dll");
+    fs::write(&dll, "").unwrap();
+
+    let mut imported = app.config().clone();
+    imported.ryzenadj_dll_path = Some(dll.to_string_lossy().into());
+    let (response, _) = app.handle_ipc_request(IpcRequest::ImportFullConfigToml {
+        toml_content: toml::to_string_pretty(&imported).unwrap(),
+    });
+    assert!(
+        matches!(response, IpcResponse::Error { code, .. } if code == "restricted_backend_path")
+    );
+    assert_eq!(app.config().ryzenadj_dll_path, None);
+    assert_eq!(config::load_config(&path).config.ryzenadj_dll_path, None);
+}
+
+#[test]
+fn mock_picker_and_osd_ipc_support_headless_configuration() {
+    let mut app = CoreApp::new(true, None).unwrap();
+    let (response, _) = app.handle_ipc_request(IpcRequest::ListRunningApps);
+    let IpcResponse::RunningApps { apps } = &response else {
+        panic!("expected mock apps: {response:?}");
+    };
+    assert_eq!(apps.len(), 3);
+    assert_eq!(apps[0].exe_name, "Code.exe");
+    assert!(
+        apps.iter()
+            .all(|app| app.pid > 0 && !app.window_title.is_empty())
+    );
+    assert_eq!(
+        app.handle_ipc_request(IpcRequest::ListRunningApps).0,
+        response
+    );
+
+    let (response, _) = app.handle_ipc_request(IpcRequest::SetOsdConfig {
+        config: OsdConfig {
+            enabled: true,
+            opacity_percent: 120,
+            refresh_ms: 50,
+            ..Default::default()
+        },
+    });
+    let IpcResponse::Status(status) = response else {
+        panic!("expected OSD status: {response:?}");
+    };
+    assert!(status.config.osd.enabled);
+    assert!(!status.osd_status.active);
+    assert_eq!(status.config.osd.opacity_percent, 100);
+    assert_eq!(status.config.osd.refresh_ms, 250);
+    assert!(app.tray_view_model().osd_enabled);
+    let (response, _) = app.handle_ipc_request(IpcRequest::ToggleOsd);
+    let IpcResponse::Status(status) = response else {
+        panic!("expected OSD status: {response:?}");
+    };
+    assert!(!status.config.osd.enabled);
+    assert!(!app.tray_view_model().osd_enabled);
+    assert!(!app.handle_tray_command(ryzentunerz_core::tray::TrayCommand::ToggleOsd));
+    assert!(app.config().osd.enabled);
+    assert!(!app.status_snapshot().osd_status.active);
 }

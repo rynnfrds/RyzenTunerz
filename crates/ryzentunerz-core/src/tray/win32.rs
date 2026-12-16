@@ -1,8 +1,8 @@
-use super::{MenuItem, TrayCommand, TrayViewModel, icon_pixels};
+use super::{MenuItem, TrayCommand, TrayViewModel, icon_pixels, parse_hotkey_combo, win32_text};
 use crate::events::{
     SystemEvent, decode_power_broadcast, install_foreground_hook, register_power_notifications,
 };
-use ryzentunerz_common::ProfileKind;
+use ryzentunerz_common::{HotkeyConfig, ProfileKind};
 use std::{
     cell::{Cell, RefCell},
     io,
@@ -19,17 +19,26 @@ use windows_sys::{
             DeleteObject,
         },
         System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
-        UI::{Shell::*, WindowsAndMessaging::*},
+        UI::{
+            Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey},
+            Shell::*,
+            WindowsAndMessaging::*,
+        },
     },
     core::w,
 };
 
 const TRAY_EVENT: u32 = WM_APP + 1;
 const UPDATE: u32 = WM_APP + 2;
+const UPDATE_HOTKEYS: u32 = WM_APP + 3;
+const NOTIFICATION: u32 = WM_APP + 4;
+const HOTKEY_IDS: std::ops::RangeInclusive<i32> = 1..=6;
 
 pub struct TrayHandle {
     hwnd: usize,
     updates: Sender<TrayViewModel>,
+    hotkeys: Sender<HotkeyConfig>,
+    notifications: Sender<(String, String)>,
     thread: Option<JoinHandle<()>>,
 }
 impl TrayHandle {
@@ -38,6 +47,18 @@ impl TrayHandle {
             unsafe {
                 PostMessageW(self.hwnd as HWND, UPDATE, 0, 0);
             }
+        }
+    }
+
+    pub fn update_hotkeys(&self, config: HotkeyConfig) {
+        if self.hotkeys.send(config).is_ok() {
+            unsafe { PostMessageW(self.hwnd as HWND, UPDATE_HOTKEYS, 0, 0) };
+        }
+    }
+
+    pub fn show_notification(&self, title: &str, body: &str) {
+        if self.notifications.send((title.into(), body.into())).is_ok() {
+            unsafe { PostMessageW(self.hwnd as HWND, NOTIFICATION, 0, 0) };
         }
     }
 
@@ -77,11 +98,21 @@ pub fn spawn_tray_thread(
     events: Option<Sender<SystemEvent>>,
 ) -> io::Result<TrayHandle> {
     let (tx, rx) = mpsc::channel();
+    let (hotkeys, hotkey_rx) = mpsc::channel();
+    let (notifications, notification_rx) = mpsc::channel();
     let (ready, started) = mpsc::channel();
     let thread = thread::Builder::new()
         .name("RyzenTunerz tray".into())
         .spawn(move || {
-            if let Err(error) = run(initial, commands, events, rx, &ready) {
+            if let Err(error) = run(
+                initial,
+                commands,
+                events,
+                rx,
+                hotkey_rx,
+                notification_rx,
+                &ready,
+            ) {
                 let _ = ready.send(Err(error));
             }
         })?;
@@ -91,6 +122,8 @@ pub fn spawn_tray_thread(
     Ok(TrayHandle {
         hwnd,
         updates: tx,
+        hotkeys,
+        notifications,
         thread: Some(thread),
     })
 }
@@ -213,6 +246,8 @@ struct Window {
     icon: RefCell<Icon>,
     commands: Sender<TrayCommand>,
     updates: Receiver<TrayViewModel>,
+    hotkeys: Receiver<HotkeyConfig>,
+    notifications: Receiver<(String, String)>,
     events: Option<Sender<SystemEvent>>,
     taskbar_created: u32,
     menu_open: Cell<bool>,
@@ -255,6 +290,50 @@ impl Window {
             self.model.replace(model);
             let _ = self.notify(NIM_MODIFY);
             drop(old);
+        }
+    }
+
+    fn unregister_hotkeys(&self) {
+        for id in HOTKEY_IDS {
+            unsafe { UnregisterHotKey(self.hwnd, id) };
+        }
+    }
+
+    fn update_hotkeys(&self) {
+        let Some(config) = self.hotkeys.try_iter().last() else {
+            return;
+        };
+        self.unregister_hotkeys();
+        if config.enabled {
+            let bindings = [
+                config.profile_eco,
+                config.profile_balanced,
+                config.profile_performance,
+                config.profile_gaming,
+                config.toggle_adaptive,
+                config.toggle_osd,
+            ];
+            for (id, binding) in HOTKEY_IDS.zip(bindings) {
+                if let Some((modifiers, key)) = binding.as_deref().and_then(parse_hotkey_combo) {
+                    unsafe { RegisterHotKey(self.hwnd, id, modifiers, key) };
+                }
+            }
+        }
+    }
+
+    fn show_notifications(&self) {
+        for (title, body) in self.notifications.try_iter() {
+            let data = NOTIFYICONDATAW {
+                cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: self.hwnd,
+                uID: 1,
+                uFlags: NIF_INFO,
+                szInfoTitle: win32_text(&title),
+                szInfo: win32_text(&body),
+                dwInfoFlags: NIIF_INFO | NIIF_NOSOUND,
+                ..Default::default()
+            };
+            unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
         }
     }
 
@@ -317,7 +396,29 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wparam: usize, lparam:
                 window.update();
                 return 0;
             }
+            UPDATE_HOTKEYS => {
+                window.update_hotkeys();
+                return 0;
+            }
+            NOTIFICATION => {
+                window.show_notifications();
+                return 0;
+            }
+            WM_HOTKEY => {
+                let command = match wparam {
+                    1 => TrayCommand::SelectProfile("eco".into()),
+                    2 => TrayCommand::SelectProfile("balanced".into()),
+                    3 => TrayCommand::SelectProfile("performance".into()),
+                    4 => TrayCommand::SelectProfile("gaming".into()),
+                    5 => TrayCommand::ToggleAdaptive,
+                    6 => TrayCommand::ToggleOsd,
+                    _ => return 0,
+                };
+                let _ = window.commands.send(command);
+                return 0;
+            }
             WM_CLOSE => {
+                window.unregister_hotkeys();
                 unsafe {
                     if window.menu_open.get() {
                         EndMenu();
@@ -341,6 +442,8 @@ fn run(
     commands: Sender<TrayCommand>,
     events: Option<Sender<SystemEvent>>,
     updates: Receiver<TrayViewModel>,
+    hotkeys: Receiver<HotkeyConfig>,
+    notifications: Receiver<(String, String)>,
     ready: &Sender<io::Result<usize>>,
 ) -> io::Result<()> {
     let icon = Icon::create(initial.active_profile_kind)?;
@@ -389,6 +492,8 @@ fn run(
         commands,
         events,
         updates,
+        hotkeys,
+        notifications,
         taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
         menu_open: Cell::new(false),
     });
@@ -411,6 +516,7 @@ fn run(
         }
         let _ = window.notify(NIM_DELETE);
     }
+    window.unregister_hotkeys();
     WINDOW.set(None);
     unsafe {
         DestroyWindow(hwnd);

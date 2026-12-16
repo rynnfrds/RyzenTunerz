@@ -105,7 +105,7 @@ pub fn load_config(path: &Path) -> ConfigLoadResult {
 }
 
 pub fn save_config_atomic(path: &Path, config: &RyzenTunerzConfig) -> Result<(), ConfigError> {
-    let data = toml::to_string_pretty(config)?;
+    let data = encode_config(config)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -123,6 +123,30 @@ pub fn save_config_atomic(path: &Path, config: &RyzenTunerzConfig) -> Result<(),
         let _ = fs::remove_file(&tmp);
     }
     Ok(save?)
+}
+
+pub(crate) fn encode_config(config: &RyzenTunerzConfig) -> Result<String, toml::ser::Error> {
+    let mut config = config.clone();
+    // TOML omits None. An explicit blank preserves cleared bindings and targets
+    // whose omitted fields would otherwise decode to their legacy defaults.
+    for field in defaulted_string_fields(&mut config) {
+        field.get_or_insert_with(String::new);
+    }
+    toml::to_string_pretty(&config)
+}
+
+fn defaulted_string_fields(config: &mut RyzenTunerzConfig) -> [&mut Option<String>; 9] {
+    [
+        &mut config.hotkeys.profile_eco,
+        &mut config.hotkeys.profile_balanced,
+        &mut config.hotkeys.profile_performance,
+        &mut config.hotkeys.profile_gaming,
+        &mut config.hotkeys.toggle_adaptive,
+        &mut config.hotkeys.toggle_osd,
+        &mut config.power_automation.ac_profile_id,
+        &mut config.power_automation.dc_profile_id,
+        &mut config.power_automation.low_battery_profile_id,
+    ]
 }
 
 fn replace(tmp: &Path, path: &Path) -> io::Result<()> {
@@ -156,6 +180,19 @@ pub fn normalize_config(config: &mut RyzenTunerzConfig) {
         config.active_profile_id = "oem_default".into();
     }
     normalize_adaptive(&mut config.adaptive);
+    config.osd.opacity_percent = config.osd.opacity_percent.clamp(30, 100);
+    config.osd.refresh_ms = config.osd.refresh_ms.clamp(250, 5000);
+    let automation = &mut config.power_automation;
+    automation.low_battery_threshold_percent =
+        automation.low_battery_threshold_percent.clamp(5, 50);
+    config.watchdog.interval_s = config.watchdog.interval_s.clamp(5, 300);
+    for field in defaulted_string_fields(config) {
+        *field = field
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+    }
 }
 
 pub(crate) fn normalize_adaptive(c: &mut AdaptiveConfig) {
@@ -188,6 +225,34 @@ pub(crate) fn normalize_adaptive(c: &mut AdaptiveConfig) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_config_defaults_and_new_settings_normalize() {
+        let mut cfg: RyzenTunerzConfig = toml::from_str("active_profile_id='eco'").unwrap();
+        let defaults = RyzenTunerzConfig::default();
+        assert_eq!(cfg.osd, defaults.osd);
+        assert_eq!(cfg.power_automation, defaults.power_automation);
+        assert_eq!(cfg.hotkeys, defaults.hotkeys);
+        assert_eq!(cfg.watchdog, defaults.watchdog);
+
+        cfg.osd.opacity_percent = 1;
+        cfg.osd.refresh_ms = 10_000;
+        cfg.power_automation.low_battery_threshold_percent = 100;
+        cfg.power_automation.dc_profile_id = None;
+        cfg.watchdog.interval_s = 1;
+        cfg.hotkeys.profile_eco = Some("  Ctrl+F2  ".into());
+        cfg.hotkeys.toggle_osd = Some("  ".into());
+        normalize_config(&mut cfg);
+        assert_eq!(cfg.osd.opacity_percent, 30);
+        assert_eq!(cfg.osd.refresh_ms, 5000);
+        assert_eq!(cfg.power_automation.low_battery_threshold_percent, 50);
+        assert_eq!(cfg.watchdog.interval_s, 5);
+        assert_eq!(cfg.hotkeys.profile_eco.as_deref(), Some("Ctrl+F2"));
+        assert_eq!(cfg.hotkeys.toggle_osd, None);
+        let mut decoded = toml::from_str(&encode_config(&cfg).unwrap()).unwrap();
+        normalize_config(&mut decoded);
+        assert_eq!(decoded, cfg);
+    }
     fn temp(name: &str) -> PathBuf {
         let root = env::temp_dir().join(format!(
             "ryzentunerz-{}-{name}-{}",

@@ -1,5 +1,8 @@
 use crate::profiles::PRESETS;
 use ryzentunerz_common::{ProfileKind, WindowsPowerMode};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_F1,
+};
 
 #[cfg(windows)]
 mod win32;
@@ -11,6 +14,7 @@ pub enum TrayCommand {
     SelectProfile(String),
     SetWindowsPowerMode(WindowsPowerMode),
     ToggleAdaptive,
+    ToggleOsd,
     RestoreOemSettings,
     OpenSettings,
     Exit,
@@ -24,6 +28,7 @@ pub struct TrayViewModel {
     pub custom_profiles: Vec<(String, String)>,
     pub power_mode: WindowsPowerMode,
     pub adaptive_enabled: bool,
+    pub osd_enabled: bool,
     pub backend_summary: String,
 }
 
@@ -85,6 +90,11 @@ impl TrayViewModel {
                 ToggleAdaptive,
                 self.adaptive_enabled,
             ),
+            Toggle(
+                "On-Screen Display (OSD)".into(),
+                ToggleOsd,
+                self.osd_enabled,
+            ),
             Action("Restore OEM Settings".into(), RestoreOemSettings),
             Separator,
             Action("Open Settings".into(), OpenSettings),
@@ -100,16 +110,46 @@ impl TrayViewModel {
             self.power_mode.display_name(),
             self.backend_summary
         );
-        let mut tip = [0; 128];
-        let mut pos = 0;
-        for ch in text.chars().filter(|&c| c != '\0') {
-            if pos + ch.len_utf16() >= tip.len() {
-                break;
-            }
-            pos += ch.encode_utf16(&mut tip[pos..]).len();
-        }
-        tip
+        win32_text(&text)
     }
+}
+
+fn win32_text<const N: usize>(text: &str) -> [u16; N] {
+    let mut buffer = [0; N];
+    let mut pos = 0;
+    for ch in text.chars().filter(|&c| c != '\0') {
+        if pos + ch.len_utf16() >= N {
+            break;
+        }
+        pos += ch.encode_utf16(&mut buffer[pos..]).len();
+    }
+    buffer
+}
+
+pub fn parse_hotkey_combo(combo: &str) -> Option<(u32, u32)> {
+    let mut parts = combo.split('+').map(str::trim);
+    let key = parts.next_back()?.to_ascii_uppercase();
+    let key = match key.as_bytes() {
+        [key @ (b'0'..=b'9' | b'A'..=b'Z')] => u32::from(*key),
+        [b'F', digit @ b'1'..=b'9'] => u32::from(VK_F1) + u32::from(digit - b'1'),
+        [b'F', b'1', digit @ b'0'..=b'2'] => u32::from(VK_F1) + 9 + u32::from(digit - b'0'),
+        _ => return None,
+    };
+    let mut modifiers = MOD_NOREPEAT;
+    for part in parts {
+        let modifier = match part.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => MOD_CONTROL,
+            "alt" => MOD_ALT,
+            "shift" => MOD_SHIFT,
+            "win" => MOD_WIN,
+            _ => return None,
+        };
+        if modifiers & modifier != 0 {
+            return None;
+        }
+        modifiers |= modifier;
+    }
+    Some((modifiers, key))
 }
 
 /// 10x10 pixel glyphs inset into a 16x16 ARGB tile. Integer coordinates
@@ -167,6 +207,32 @@ fn icon_pixels(kind: ProfileKind) -> [u32; 256] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn global_hotkey_parser_accepts_only_supported_combinations() {
+        assert_eq!(parse_hotkey_combo("0"), Some((MOD_NOREPEAT, b'0'.into())));
+        assert_eq!(
+            parse_hotkey_combo(" control + ALT + a "),
+            Some((MOD_NOREPEAT | MOD_CONTROL | MOD_ALT, b'A'.into()))
+        );
+        assert_eq!(
+            parse_hotkey_combo("Win+Shift+f12"),
+            Some((MOD_NOREPEAT | MOD_WIN | MOD_SHIFT, u32::from(VK_F1) + 11))
+        );
+        for invalid in [
+            "",
+            "Ctrl",
+            "Ctrl++A",
+            "+A",
+            "Ctrl+A+B",
+            "Ctrl+F0",
+            "F13",
+            "Ctrl+Control+A",
+            "Meta+A",
+        ] {
+            assert_eq!(parse_hotkey_combo(invalid), None, "{invalid}");
+        }
+    }
     #[test]
     fn view_model_selects_exactly_one_profile_and_mode() {
         let view = TrayViewModel {
@@ -175,6 +241,7 @@ mod tests {
             active_profile_kind: ProfileKind::Custom,
             custom_profiles: vec![("mine".into(), "Mine".into())],
             adaptive_enabled: true,
+            osd_enabled: true,
             power_mode: WindowsPowerMode::BestPerformance,
             ..Default::default()
         };
@@ -201,7 +268,8 @@ mod tests {
             [
                 TrayCommand::SelectProfile("mine".into()),
                 TrayCommand::SetWindowsPowerMode(view.power_mode),
-                TrayCommand::ToggleAdaptive
+                TrayCommand::ToggleAdaptive,
+                TrayCommand::ToggleOsd
             ]
         );
         assert!(matches!(

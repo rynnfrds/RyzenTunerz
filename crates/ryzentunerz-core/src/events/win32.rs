@@ -1,4 +1,5 @@
 use super::{EventError, SystemEvent, build_schtasks_create_args};
+use ryzentunerz_common::RunningAppInfo;
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -12,7 +13,7 @@ use std::{
 };
 use windows_sys::{
     Win32::{
-        Foundation::{CloseHandle, HANDLE, HWND},
+        Foundation::{CloseHandle, HANDLE, HWND, LPARAM},
         System::{Power::*, SystemInformation::GetSystemDirectoryW, Threading::*},
         UI::{
             Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
@@ -24,6 +25,8 @@ use windows_sys::{
 
 const GUID_ACDC_POWER_SOURCE: GUID = GUID::from_u128(0x5d3e9a59_e9d5_4b00_a6bd_ff34ff516548);
 const GUID_POWER_SAVING_STATUS: GUID = GUID::from_u128(0xe00958c0_c213_4ace_ac77_fecced2eeea5);
+const GUID_BATTERY_PERCENTAGE_REMAINING: GUID =
+    GUID::from_u128(0xa7ad8041_b45a_4cae_87a3_eecbb468a9e1);
 
 #[repr(C)]
 #[derive(Default)]
@@ -78,6 +81,10 @@ fn setting_change(lparam: isize) -> Option<SystemEvent> {
         })
     } else if matches(GUID_POWER_SAVING_STATUS) {
         Some(SystemEvent::PowerModeChanged)
+    } else if matches(GUID_BATTERY_PERCENTAGE_REMAINING) && data.value <= 100 {
+        Some(SystemEvent::BatteryPercentageChanged {
+            percent: data.value as u8,
+        })
     } else {
         None
     }
@@ -119,7 +126,11 @@ impl Drop for PowerNotificationGuard {
 )]
 pub fn register_power_notifications(hwnd: *mut c_void) -> PowerNotificationGuard {
     let mut guard = PowerNotificationGuard(Vec::new());
-    for setting in [GUID_ACDC_POWER_SOURCE, GUID_POWER_SAVING_STATUS] {
+    for setting in [
+        GUID_ACDC_POWER_SOURCE,
+        GUID_POWER_SAVING_STATUS,
+        GUID_BATTERY_PERCENTAGE_REMAINING,
+    ] {
         let mut handle = null_mut();
         if unsafe {
             PowerSettingRegisterNotification(
@@ -154,13 +165,31 @@ unsafe extern "system" fn foreground(
     let Some(tx) = HOOKS.with_borrow(|hooks| hooks.get(&hook).cloned()) else {
         return;
     };
-    let mut pid = 0;
-    if hwnd.is_null() || unsafe { GetWindowThreadProcessId(hwnd, &mut pid) } == 0 || pid == 0 {
+    let Some(pid) = window_pid(hwnd) else {
         return;
-    }
+    };
+    let (exe_name, full_path) = process_image(pid).unwrap_or_default();
+    let _ = tx.send(SystemEvent::ForegroundAppChanged {
+        pid,
+        exe_name,
+        full_path,
+    });
+}
+
+fn window_pid(hwnd: HWND) -> Option<u32> {
+    let mut pid = 0;
+    (!hwnd.is_null() && unsafe { GetWindowThreadProcessId(hwnd, &mut pid) } != 0 && pid != 0)
+        .then_some(pid)
+}
+
+pub(crate) fn foreground_pid() -> Option<u32> {
+    window_pid(unsafe { GetForegroundWindow() })
+}
+
+pub(crate) fn process_image(pid: u32) -> Option<(String, String)> {
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if process.is_null() {
-        return;
+        return None;
     }
     let mut path = vec![0u16; 32_768];
     let mut len = path.len() as u32;
@@ -169,17 +198,61 @@ unsafe extern "system" fn foreground(
         CloseHandle(process);
     }
     if ok == 0 {
-        return;
+        return None;
     }
     let full_path = String::from_utf16_lossy(&path[..len as usize]);
-    let Some(name) = Path::new(&full_path).file_name() else {
-        return;
-    };
-    let exe_name = name.to_string_lossy().into_owned();
-    let _ = tx.send(SystemEvent::ForegroundAppChanged {
-        exe_name,
-        full_path,
-    });
+    let exe_name = Path::new(&full_path)
+        .file_name()?
+        .to_string_lossy()
+        .into_owned();
+    Some((exe_name, full_path))
+}
+
+pub fn list_running_apps() -> Vec<RunningAppInfo> {
+    unsafe extern "system" fn visit(hwnd: HWND, state: LPARAM) -> i32 {
+        if unsafe {
+            IsWindowVisible(hwnd) == 0
+                || !GetWindow(hwnd, GW_OWNER).is_null()
+                || GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW != 0
+        } {
+            return 1;
+        }
+        let Some(pid) = window_pid(hwnd).filter(|&pid| pid != std::process::id()) else {
+            return 1;
+        };
+        let title_capacity = unsafe { GetWindowTextLengthW(hwnd) }.saturating_add(1);
+        if title_capacity <= 1 {
+            return 1;
+        }
+        let mut title = vec![0; title_capacity as usize];
+        let length = unsafe { GetWindowTextW(hwnd, title.as_mut_ptr(), title_capacity) };
+        let window_title = String::from_utf16_lossy(&title[..length.max(0) as usize]);
+        if window_title.trim().is_empty() {
+            return 1;
+        }
+        if let Some((exe_name, full_path)) = process_image(pid)
+            && !["ryzentunerz.exe", "ryzentunerz-ui.exe"]
+                .iter()
+                .any(|excluded| exe_name.eq_ignore_ascii_case(excluded))
+        {
+            // EnumWindows calls this synchronously with our map as its context.
+            let apps = unsafe { &mut *(state as *mut HashMap<String, RunningAppInfo>) };
+            apps.entry(full_path.to_lowercase())
+                .or_insert(RunningAppInfo {
+                    pid,
+                    exe_name,
+                    full_path,
+                    window_title,
+                });
+        }
+        1
+    }
+
+    let mut apps = HashMap::<String, RunningAppInfo>::new();
+    unsafe { EnumWindows(Some(visit), (&raw mut apps) as LPARAM) };
+    let mut apps: Vec<RunningAppInfo> = apps.into_values().collect();
+    apps.sort_by_cached_key(|app| (app.exe_name.to_lowercase(), app.full_path.to_lowercase()));
+    apps
 }
 
 #[must_use]
@@ -305,6 +378,12 @@ mod tests {
             Some(SystemEvent::PowerModeChanged)
         );
         assert_eq!(decode(GUID::default(), 4, 1), None);
+        assert_eq!(
+            decode(GUID_BATTERY_PERCENTAGE_REMAINING, 4, 100),
+            Some(SystemEvent::BatteryPercentageChanged { percent: 100 })
+        );
+        assert_eq!(decode(GUID_BATTERY_PERCENTAGE_REMAINING, 4, 101), None);
+        assert_eq!(decode(GUID_BATTERY_PERCENTAGE_REMAINING, 1, 50), None);
     }
     #[test]
     fn query_checks_task_settings_not_trigger_or_localized_status() {

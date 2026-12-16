@@ -7,6 +7,7 @@ use crate::{
     events::{self, SystemEvent},
     hardware,
     monitoring::TelemetryCollector,
+    osd::OsdController,
     power::{MockPowerProvider, PowerError, PowerProvider, Win32PowerProvider},
     profiles, safety,
     tray::{TrayCommand, TrayController, TrayHandle, TrayViewModel},
@@ -14,9 +15,10 @@ use crate::{
 use ipc_server::{IpcEnvelope, IpcServerHandle, send_ipc_request, spawn_ipc_server};
 use ryzentunerz_common::{
     ActiveAppOverride, AppRule, ApplyParamStatus, Capabilities, CoreStatusSnapshot, EventLogEntry,
-    EventSeverity, HardwareInfo, IpcRequest, IpcResponse, MOCK_PIPE_NAME, PIPE_NAME, PowerState,
-    ProfileKind, RequestedVsActual, RyzenTunerzConfig, SecurityStatus, TelemetrySnapshot,
-    TuningParams, WindowsPowerConfig,
+    EventSeverity, HardwareInfo, IpcRequest, IpcResponse, MOCK_PIPE_NAME, OsdConfig, OsdMetrics,
+    PIPE_NAME, PowerState, Profile, ProfileKind, RequestedVsActual, RunningAppInfo,
+    RyzenTunerzConfig, SecurityStatus, TelemetrySnapshot, TuningParams, WindowsPowerConfig,
+    shutdown_event_name,
 };
 use std::{
     collections::VecDeque,
@@ -33,7 +35,7 @@ use std::{
 use thiserror::Error;
 use windows_sys::Win32::{
     Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE},
-    System::Threading::CreateMutexW,
+    System::Threading::{CreateEventW, CreateMutexW, ResetEvent, SetEvent},
 };
 
 const MAX_EVENT_LOG: usize = 100;
@@ -87,11 +89,41 @@ impl Drop for SingleInstanceGuard {
     }
 }
 
+struct ShutdownEvent(HANDLE);
+
+impl ShutdownEvent {
+    fn create(pipe_name: &str) -> Result<Self, CoreError> {
+        let name: Vec<u16> = shutdown_event_name(pipe_name)
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        let handle = unsafe { CreateEventW(null(), 1, 0, name.as_ptr()) };
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let event = Self(handle);
+        if unsafe { ResetEvent(event.0) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(event)
+    }
+}
+
+impl Drop for ShutdownEvent {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
 fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+fn is_editable_preset(profile: &Profile) -> bool {
+    profile.is_builtin && profiles::PRESETS.iter().any(|(id, _)| *id == profile.id)
 }
 
 fn attach_parent_console() {
@@ -184,13 +216,20 @@ pub struct CoreApp {
     latest_telemetry: Option<TelemetrySnapshot>,
     telemetry_subscribed: bool,
     adaptive_engine: AdaptiveEngine,
+    automation_ac_online: bool,
+    low_battery_triggered: bool,
     active_app_override: Option<ActiveAppOverride>,
+    osd: OsdController,
+    osd_window_allowed: bool,
+    foreground_pid: Option<u32>,
+    foreground_exe: Option<String>,
     last_verified_limits: Option<TuningParams>,
     last_applied_source: Option<LastAppliedSource>,
     requested_vs_actual: Option<RequestedVsActual>,
     recent_events: VecDeque<EventLogEntry>,
     tray_handle: Option<TrayHandle>,
     mock_ac_override: Option<bool>,
+    mock_battery_override: Option<u8>,
 }
 
 impl CoreApp {
@@ -319,6 +358,23 @@ impl CoreApp {
             .expect("OEM snapshot is always populated above");
         let before_profiles = cfg.profiles.clone();
         profiles::ensure_builtin_profiles(&mut cfg.profiles, &oem_snapshot, &hardware);
+        if !needs_oem {
+            for profile in before_profiles
+                .iter()
+                .filter(|profile| is_editable_preset(profile))
+            {
+                if safety::validate_tuning_params(
+                    &profile.tuning,
+                    &hardware,
+                    &capabilities,
+                    &cfg.consent,
+                )
+                .is_ok()
+                {
+                    let _ = profiles::upsert_profile(&mut cfg.profiles, profile.clone());
+                }
+            }
+        }
         if cfg.profiles != before_profiles {
             dirty = true;
         }
@@ -339,18 +395,25 @@ impl CoreApp {
             backend,
             capabilities,
             power,
+            automation_ac_online: power_state.ac_online,
             power_state,
             telemetry_collector: TelemetryCollector::new(),
             latest_telemetry: None,
             telemetry_subscribed: false,
             adaptive_engine: AdaptiveEngine::new(),
+            low_battery_triggered: false,
             active_app_override: None,
+            osd: OsdController::new(),
+            osd_window_allowed: false,
+            foreground_pid: None,
+            foreground_exe: None,
             last_verified_limits: None,
             last_applied_source: None,
             requested_vs_actual: None,
             recent_events: events,
             tray_handle: None,
             mock_ac_override: None,
+            mock_battery_override: None,
         };
 
         app.push_event(
@@ -386,10 +449,12 @@ impl CoreApp {
             }
         }
 
+        app.sync_osd();
         Ok(app)
     }
 
     pub fn set_tray_handle(&mut self, handle: TrayHandle) {
+        handle.update_hotkeys(self.config.hotkeys.clone());
         self.tray_handle = Some(handle);
         self.sync_tray();
     }
@@ -440,7 +505,7 @@ impl CoreApp {
             requested_vs_actual: self.requested_vs_actual.clone(),
             adaptive_state: self.adaptive_engine.state(),
             telemetry: self.latest_telemetry.clone(),
-            osd_status: ryzentunerz_common::OsdStatus::default(),
+            osd_status: self.osd.status(),
             config: self.config.clone(),
             recent_events: self.recent_events.iter().cloned().collect(),
         }
@@ -470,6 +535,7 @@ impl CoreApp {
             custom_profiles,
             power_mode: self.power_state.active_power_mode,
             adaptive_enabled: self.config.adaptive.enabled,
+            osd_enabled: self.config.osd.enabled,
             backend_summary: self.backend.kind().display_name().into(),
         }
     }
@@ -478,6 +544,71 @@ impl CoreApp {
         if let Some(tray) = &self.tray_handle {
             tray.update_view_model(self.tray_view_model());
         }
+    }
+
+    fn notify_tray(&self, title: &str, body: &str) {
+        if self.config.hotkeys.tray_notifications_enabled
+            && let Some(tray) = &self.tray_handle
+        {
+            tray.show_notification(title, body);
+        }
+    }
+
+    pub fn set_osd_window_allowed(&mut self, allowed: bool) {
+        self.osd_window_allowed = allowed;
+        self.sync_osd();
+    }
+
+    pub fn shutdown_osd(&mut self) {
+        self.osd.shutdown();
+    }
+
+    fn sync_osd(&mut self) {
+        self.osd
+            .apply_config(&self.config.osd, self.osd_window_allowed);
+        self.tick_osd();
+    }
+
+    fn set_osd_config(&mut self, osd: OsdConfig) {
+        self.config.osd = osd;
+        config::normalize_config(&mut self.config);
+        self.save_config();
+        self.sync_osd();
+        self.sync_tray();
+    }
+
+    fn toggle_osd(&mut self) {
+        let mut osd = self.config.osd.clone();
+        osd.enabled = !osd.enabled;
+        self.set_osd_config(osd);
+    }
+
+    pub fn tick_osd(&mut self) {
+        if !self.osd.status().active {
+            return;
+        }
+        let pid = events::foreground_pid();
+        if pid != self.foreground_pid {
+            self.foreground_pid = pid;
+            self.foreground_exe = pid.and_then(events::process_image).map(|(exe, _)| exe);
+        }
+        let telemetry = self.refresh_telemetry();
+        let profile_id = self.effective_profile_id();
+        let metrics = OsdMetrics {
+            profile_name: profiles::find_profile(&self.config.profiles, &profile_id)
+                .map_or(profile_id, |profile| profile.name.clone()),
+            cpu_temp_c: telemetry.tctl_temp_c,
+            power_w: telemetry.socket_power_w.or(telemetry.stapm_value_w),
+            cpu_avg_mhz: telemetry.core_avg_clk_mhz,
+            cpu_peak_mhz: telemetry.core_max_clk_mhz,
+            cpu_usage_percent: Some(telemetry.cpu_util_percent),
+            ac_online: self.power_state.ac_online,
+            battery_percent: self.power_state.battery_percent,
+            foreground_pid: self.foreground_pid,
+            foreground_exe: self.foreground_exe.clone(),
+            ..OsdMetrics::default()
+        };
+        self.osd.update(&metrics);
     }
 
     fn push_event(&mut self, severity: EventSeverity, category: &str, message: impl Into<String>) {
@@ -508,16 +639,26 @@ impl CoreApp {
         }
     }
 
-    pub fn refresh_telemetry(&mut self) -> TelemetrySnapshot {
+    fn refresh_power_state(&mut self) {
         if let Ok(mut state) = self.power.read_state() {
             if let Some(ac) = self.mock_ac_override {
                 state.ac_online = ac;
             }
+            if let Some(percent) = self.mock_battery_override {
+                state.battery_percent = Some(percent);
+            }
             self.power_state = state;
         }
+    }
+
+    pub fn refresh_telemetry(&mut self) -> TelemetrySnapshot {
+        self.refresh_power_state();
         let mut snap = self.telemetry_collector.sample(&mut *self.backend);
         if let Some(ac) = self.mock_ac_override {
             snap.ac_online = ac;
+        }
+        if let Some(percent) = self.mock_battery_override {
+            snap.battery_percent = Some(percent);
         }
         self.latest_telemetry = Some(snap.clone());
         snap
@@ -544,12 +685,7 @@ impl CoreApp {
             }
             Err(err) => return Err(err.to_string()),
         }
-        if let Ok(mut state) = self.power.read_state() {
-            if let Some(ac) = self.mock_ac_override {
-                state.ac_online = ac;
-            }
-            self.power_state = state;
-        }
+        self.refresh_power_state();
         Ok(())
     }
 
@@ -665,76 +801,26 @@ impl CoreApp {
                 {
                     match safety::detect_sleep_reset(&mut *self.backend, expected) {
                         Ok(true) => {
-                            let source = self.last_applied_source.clone();
-                            match source {
-                                Some(LastAppliedSource::AdHoc(tuning, win_cfg)) => {
-                                    self.push_event(
-                                        EventSeverity::Warning,
-                                        "safety",
-                                        "Detected sleep reset; re-applying ad-hoc tuning",
-                                    );
-                                    let id = self.effective_profile_id();
-                                    match safety::apply_safe_tuning(
-                                        &mut *self.backend,
-                                        &id,
-                                        &tuning,
-                                        &self.hardware,
-                                        &self.capabilities,
-                                        &self.config.consent,
-                                    ) {
-                                        Ok(mut report) => {
-                                            if let Err(err) = self.apply_windows_power_safe(
-                                                &win_cfg,
-                                                &mut report.warnings,
-                                            ) {
-                                                report.warnings.push(format!(
-                                                    "Windows power update failed: {err}"
-                                                ));
-                                            }
-                                            self.last_verified_limits =
-                                                verified_limits_from_report(&report);
-                                            self.requested_vs_actual = Some(report);
-                                        }
-                                        Err(err) => {
-                                            self.push_event(
-                                                EventSeverity::Error,
-                                                "safety",
-                                                format!(
-                                                    "Re-apply ad-hoc after sleep failed: {err}"
-                                                ),
-                                            );
-                                        }
-                                    }
-                                }
-                                Some(LastAppliedSource::Profile(id)) => {
-                                    let is_override = self.active_app_override.is_some();
-                                    self.push_event(
-                                        EventSeverity::Warning,
-                                        "safety",
-                                        format!("Detected sleep reset; re-applying '{id}'"),
-                                    );
-                                    if let Err(err) = self.apply_profile_internal(&id, is_override)
-                                    {
-                                        self.push_event(
-                                            EventSeverity::Error,
-                                            "safety",
-                                            format!("Re-apply after sleep failed: {err}"),
-                                        );
-                                    }
-                                }
-                                None => {
-                                    let target = self.effective_profile_id();
-                                    let is_override = self.active_app_override.is_some();
-                                    if let Err(err) =
-                                        self.apply_profile_internal(&target, is_override)
-                                    {
-                                        self.push_event(
-                                            EventSeverity::Error,
-                                            "safety",
-                                            format!("Re-apply after sleep failed: {err}"),
-                                        );
-                                    }
-                                }
+                            self.push_event(
+                                EventSeverity::Warning,
+                                "safety",
+                                "Detected sleep reset; re-applying limits",
+                            );
+                            let result = if self.last_applied_source.is_some() {
+                                self.reapply_last_source()
+                            } else {
+                                self.apply_profile_internal(
+                                    &self.effective_profile_id(),
+                                    self.active_app_override.is_some(),
+                                )
+                                .map(|_| ())
+                            };
+                            if let Err(err) = result {
+                                self.push_event(
+                                    EventSeverity::Error,
+                                    "safety",
+                                    format!("Re-apply after sleep failed: {err}"),
+                                );
                             }
                         }
                         Ok(false) => {}
@@ -752,38 +838,128 @@ impl CoreApp {
                 if self.is_mock {
                     self.mock_ac_override = Some(ac_online);
                 }
-                if let Ok(mut state) = self.power.read_state() {
-                    if let Some(ac) = self.mock_ac_override {
-                        state.ac_online = ac;
-                    }
-                    self.power_state = state;
-                } else {
-                    self.power_state.ac_online = ac_online;
+                let changed = self.automation_ac_online != ac_online;
+                self.refresh_power_state();
+                self.power_state.ac_online = ac_online;
+                if ac_online {
+                    self.low_battery_triggered = false;
                 }
-                self.push_event(
-                    EventSeverity::Info,
-                    "power",
-                    format!(
-                        "Power source changed to {}",
-                        if ac_online { "AC" } else { "Battery (DC)" }
-                    ),
-                );
-                if self.config.adaptive.enabled {
-                    self.run_adaptive_step(now_unix_ms());
+                if changed {
+                    self.push_event(
+                        EventSeverity::Info,
+                        "power",
+                        format!(
+                            "Power source changed to {}",
+                            if ac_online { "AC" } else { "Battery (DC)" }
+                        ),
+                    );
+                    self.evaluate_power_automation();
+                    if self.config.adaptive.enabled {
+                        self.run_adaptive_step(now_unix_ms());
+                    }
+                } else {
+                    self.evaluate_low_battery();
                 }
                 self.sync_tray();
             }
-            SystemEvent::PowerModeChanged => {
-                if let Ok(state) = self.power.read_state() {
-                    self.power_state = state;
+            SystemEvent::BatteryPercentageChanged { percent } => {
+                if self.is_mock {
+                    self.mock_battery_override = Some(percent);
                 }
+                self.power_state.battery_percent = Some(percent);
+                self.evaluate_low_battery();
+            }
+            SystemEvent::PowerModeChanged => {
+                self.refresh_power_state();
                 self.sync_tray();
             }
             SystemEvent::ForegroundAppChanged {
+                pid,
                 exe_name,
                 full_path,
             } => {
+                self.foreground_pid = Some(pid);
+                self.foreground_exe = (!exe_name.is_empty()).then(|| exe_name.clone());
                 self.handle_foreground_app_changed(&exe_name, &full_path);
+            }
+        }
+    }
+
+    /// Returns whether low-battery automation takes priority over the DC profile.
+    fn evaluate_low_battery(&mut self) -> bool {
+        let automation = &self.config.power_automation;
+        let threshold = automation.low_battery_threshold_percent;
+        if self.power_state.ac_online
+            || !automation.low_battery_enabled
+            || self
+                .power_state
+                .battery_percent
+                .is_some_and(|percent| percent >= threshold.saturating_add(5))
+        {
+            self.low_battery_triggered = false;
+            return false;
+        }
+        if self.low_battery_triggered {
+            return true;
+        }
+        if self
+            .power_state
+            .battery_percent
+            .is_none_or(|percent| percent > threshold)
+        {
+            return false;
+        }
+        let Some(profile) = automation
+            .low_battery_profile_id
+            .as_deref()
+            .and_then(|id| profiles::find_profile(&self.config.profiles, id))
+        else {
+            return false;
+        };
+
+        let (id, name) = (profile.id.clone(), profile.name.clone());
+        let previous_override = self.active_app_override.take();
+        match self.apply_profile_internal(&id, false) {
+            Ok(_) => {
+                self.low_battery_triggered = true;
+                let message = format!("Low battery: switched to {name}");
+                self.push_event(EventSeverity::Info, "power_automation", &message);
+                self.notify_tray("Low battery", &format!("Switched to {name}"));
+                true
+            }
+            Err(err) => {
+                self.active_app_override = previous_override;
+                self.push_event(EventSeverity::Warning, "power_automation", err);
+                false
+            }
+        }
+    }
+
+    fn evaluate_power_automation(&mut self) {
+        self.automation_ac_online = self.power_state.ac_online;
+        if self.evaluate_low_battery() || !self.config.power_automation.auto_switch_enabled {
+            return;
+        }
+        let (source, target) = if self.power_state.ac_online {
+            ("AC power", &self.config.power_automation.ac_profile_id)
+        } else {
+            ("Battery power", &self.config.power_automation.dc_profile_id)
+        };
+        let Some(profile) = target
+            .as_deref()
+            .and_then(|id| profiles::find_profile(&self.config.profiles, id))
+        else {
+            return;
+        };
+        let (id, name) = (profile.id.clone(), profile.name.clone());
+        if let Some(active) = &mut self.active_app_override {
+            active.previous_profile_id = id.clone();
+            self.config.active_profile_id = id;
+            self.save_config();
+        } else if self.config.active_profile_id != id {
+            match self.apply_profile_internal(&id, false) {
+                Ok(_) => self.notify_tray(source, &format!("Switched to {name}")),
+                Err(err) => self.push_event(EventSeverity::Warning, "power_automation", err),
             }
         }
     }
@@ -856,6 +1032,73 @@ impl CoreApp {
                 }
             }
         }
+    }
+
+    fn apply_ad_hoc(
+        &mut self,
+        tuning: TuningParams,
+        windows_power: WindowsPowerConfig,
+    ) -> Result<(), String> {
+        let id = self.effective_profile_id();
+        let mut report = safety::apply_safe_tuning(
+            &mut *self.backend,
+            &id,
+            &tuning,
+            &self.hardware,
+            &self.capabilities,
+            &self.config.consent,
+        )
+        .map_err(|err| err.to_string())?;
+        if let Err(err) = self.apply_windows_power_safe(&windows_power, &mut report.warnings) {
+            report
+                .warnings
+                .push(format!("Windows power update failed: {err}"));
+        }
+        self.last_verified_limits = verified_limits_from_report(&report);
+        self.last_applied_source = Some(LastAppliedSource::AdHoc(tuning, windows_power));
+        self.requested_vs_actual = Some(report);
+        self.sync_tray();
+        Ok(())
+    }
+
+    fn reapply_last_source(&mut self) -> Result<(), String> {
+        match self.last_applied_source.clone() {
+            Some(LastAppliedSource::Profile(id)) => self
+                .apply_profile_internal(&id, self.active_app_override.is_some())
+                .map(|_| ()),
+            Some(LastAppliedSource::AdHoc(tuning, windows_power)) => {
+                self.apply_ad_hoc(tuning, windows_power)
+            }
+            None => Err("No previous tuning source is available".into()),
+        }
+    }
+
+    pub fn run_watchdog_check(&mut self) -> bool {
+        if !self.config.watchdog.enabled
+            || !self.last_verified_limits.as_ref().is_some_and(|expected| {
+                matches!(
+                    safety::detect_sleep_reset(&mut *self.backend, expected),
+                    Ok(true)
+                )
+            })
+        {
+            return false;
+        }
+        if let Err(err) = self.reapply_last_source() {
+            self.push_event(
+                EventSeverity::Error,
+                "watchdog",
+                format!("Watchdog re-apply failed: {err}"),
+            );
+            return false;
+        }
+        self.push_event(
+            EventSeverity::Warning,
+            "watchdog",
+            "Watchdog detected EC/firmware limit drift; re-applied limits",
+        );
+        self.notify_tray("Watchdog", "Re-applied limits after firmware reset");
+        true
     }
 
     pub fn run_adaptive_step(&mut self, now_ms: u64) -> bool {
@@ -987,8 +1230,13 @@ impl CoreApp {
         match cmd {
             TrayCommand::SelectProfile(profile_id) => {
                 self.active_app_override = None;
-                if let Err(err) = self.apply_profile_internal(&profile_id, false) {
-                    self.push_event(EventSeverity::Error, "tray", err);
+                match self.apply_profile_internal(&profile_id, false) {
+                    Ok(_) => {
+                        let profile = profiles::find_profile(&self.config.profiles, &profile_id)
+                            .expect("applied profile");
+                        self.notify_tray("Profile", &format!("Switched to {}", profile.name));
+                    }
+                    Err(err) => self.push_event(EventSeverity::Error, "tray", err),
                 }
             }
             TrayCommand::SetWindowsPowerMode(mode) => {
@@ -999,9 +1247,7 @@ impl CoreApp {
                         format!("Windows Power Mode change failed: {err}"),
                     );
                 } else {
-                    if let Ok(state) = self.power.read_state() {
-                        self.power_state = state;
-                    }
+                    self.refresh_power_state();
                     self.push_event(
                         EventSeverity::Info,
                         "power",
@@ -1015,20 +1261,28 @@ impl CoreApp {
                 if !self.config.adaptive.enabled {
                     self.adaptive_engine.reset();
                 }
+                let state = if self.config.adaptive.enabled {
+                    "Enabled"
+                } else {
+                    "Disabled"
+                };
                 self.push_event(
                     EventSeverity::Info,
                     "adaptive",
-                    format!(
-                        "Adaptive Performance {}",
-                        if self.config.adaptive.enabled {
-                            "enabled"
-                        } else {
-                            "disabled"
-                        }
-                    ),
+                    format!("Adaptive Performance {state}"),
                 );
                 self.save_config();
                 self.sync_tray();
+                self.notify_tray("Adaptive Performance", state);
+            }
+            TrayCommand::ToggleOsd => {
+                self.toggle_osd();
+                let state = if self.config.osd.enabled {
+                    "Enabled"
+                } else {
+                    "Disabled"
+                };
+                self.notify_tray("On-Screen Display", state);
             }
             TrayCommand::RestoreOemSettings => {
                 if let Err(err) = self.restore_oem_internal() {
@@ -1074,6 +1328,109 @@ impl CoreApp {
                 format!("Failed to launch {}: {err}", ui_exe.display()),
             );
         }
+    }
+
+    fn reload_backend(&mut self) {
+        self.security = hardware::detect_security_status(
+            self.config.ryzenadj_dll_path.as_deref(),
+            self.config.ryzenadj_cli_path.as_deref(),
+        );
+        self.backend = backend::create_backend(false, &self.hardware, &self.security);
+        self.capabilities =
+            hardware::effective_capabilities(self.hardware.family, self.backend.status().available);
+        self.last_verified_limits = None;
+    }
+
+    fn import_full_config(&mut self, content: &str) -> Result<(), (&'static str, String)> {
+        let mut imported: RyzenTunerzConfig =
+            toml::from_str(content).map_err(|err| ("invalid_config", err.to_string()))?;
+        config::normalize_config(&mut imported);
+        let exe = env::current_exe().ok();
+        let exe_dir = exe.as_deref().and_then(Path::parent);
+        for (path, filename) in [
+            (imported.ryzenadj_dll_path.as_deref(), "libryzenadj.dll"),
+            (imported.ryzenadj_cli_path.as_deref(), "ryzenadj.exe"),
+        ] {
+            if let Some(path) = path {
+                hardware::validate_backend_binary_path(
+                    path,
+                    filename,
+                    self.security.is_elevated,
+                    exe_dir,
+                )
+                .map_err(|err| ("restricted_backend_path", err))?;
+            }
+        }
+
+        imported.consent = self.config.consent.clone();
+        imported.oem_snapshot = self.config.oem_snapshot.clone();
+        let oem = imported
+            .oem_snapshot
+            .as_ref()
+            .expect("OEM snapshot captured at startup");
+        let (mut presets, custom): (Vec<_>, Vec<_>) = std::mem::take(&mut imported.profiles)
+            .into_iter()
+            .partition(|profile| profile.is_builtin);
+        presets.retain(is_editable_preset);
+        for profile in custom.iter().chain(&presets) {
+            safety::validate_tuning_params(
+                &profile.tuning,
+                &self.hardware,
+                &self.capabilities,
+                &imported.consent,
+            )
+            .map_err(|err| ("invalid_tuning", format!("{}: {err}", profile.name)))?;
+        }
+        imported.profiles = custom;
+        profiles::ensure_builtin_profiles(&mut imported.profiles, oem, &self.hardware);
+        for profile in presets {
+            profiles::upsert_profile(&mut imported.profiles, profile)
+                .map_err(|err| ("invalid_profile", err.to_string()))?;
+        }
+
+        if profiles::find_profile(&imported.profiles, &imported.active_profile_id).is_none() {
+            imported.active_profile_id = "oem_default".into();
+        }
+        for target in [
+            &mut imported.power_automation.ac_profile_id,
+            &mut imported.power_automation.dc_profile_id,
+            &mut imported.power_automation.low_battery_profile_id,
+        ] {
+            if target
+                .as_deref()
+                .is_some_and(|id| profiles::find_profile(&imported.profiles, id).is_none())
+            {
+                *target = None;
+            }
+        }
+
+        let paths_changed = self.config.ryzenadj_dll_path != imported.ryzenadj_dll_path
+            || self.config.ryzenadj_cli_path != imported.ryzenadj_cli_path;
+        if self.persist_config {
+            config::save_config_atomic(&self.config_path, &imported)
+                .map_err(|err| ("config_save_failed", err.to_string()))?;
+        }
+        self.config = imported;
+        if paths_changed && !self.is_mock {
+            self.reload_backend();
+        }
+        self.low_battery_triggered = false;
+        self.active_app_override = None;
+        self.adaptive_engine.reset();
+        self.last_applied_source = None;
+        self.last_verified_limits = None;
+        self.requested_vs_actual = None;
+        if let Some(tray) = &self.tray_handle {
+            tray.update_hotkeys(self.config.hotkeys.clone());
+        }
+        self.sync_osd();
+        self.sync_tray();
+        self.push_event(
+            EventSeverity::Info,
+            "config",
+            "Imported configuration backup",
+        );
+        Ok(())
     }
 
     pub fn handle_ipc_request(&mut self, req: IpcRequest) -> (IpcResponse, bool) {
@@ -1245,45 +1602,19 @@ impl CoreApp {
             IpcRequest::ApplyAdHocTuning {
                 tuning,
                 windows_power,
-            } => {
-                let active_id = self.effective_profile_id();
-                match safety::apply_safe_tuning(
-                    &mut *self.backend,
-                    &active_id,
-                    &tuning,
-                    &self.hardware,
-                    &self.capabilities,
-                    &self.config.consent,
-                ) {
-                    Ok(mut report) => {
-                        if let Err(err) =
-                            self.apply_windows_power_safe(&windows_power, &mut report.warnings)
-                        {
-                            report
-                                .warnings
-                                .push(format!("Windows power update failed: {err}"));
-                        }
-                        self.last_verified_limits = verified_limits_from_report(&report);
-                        self.last_applied_source =
-                            Some(LastAppliedSource::AdHoc(tuning, windows_power));
-                        self.requested_vs_actual = Some(report);
-                        self.sync_tray();
-                        (IpcResponse::Status(Box::new(self.status_snapshot())), false)
-                    }
-                    Err(err) => (
-                        IpcResponse::Error {
-                            code: "apply_adhoc_failed".into(),
-                            message: err.to_string(),
-                        },
-                        false,
-                    ),
-                }
-            }
+            } => match self.apply_ad_hoc(tuning, windows_power) {
+                Ok(()) => (IpcResponse::Status(Box::new(self.status_snapshot())), false),
+                Err(message) => (
+                    IpcResponse::Error {
+                        code: "apply_adhoc_failed".into(),
+                        message,
+                    },
+                    false,
+                ),
+            },
             IpcRequest::SetWindowsPowerMode { mode } => match self.power.set_power_mode(mode) {
                 Ok(()) => {
-                    if let Ok(state) = self.power.read_state() {
-                        self.power_state = state;
-                    }
+                    self.refresh_power_state();
                     self.sync_tray();
                     (IpcResponse::Status(Box::new(self.status_snapshot())), false)
                 }
@@ -1297,9 +1628,7 @@ impl CoreApp {
             },
             IpcRequest::SetWindowsPowerPlan { guid } => match self.power.set_power_plan(&guid) {
                 Ok(()) => {
-                    if let Ok(state) = self.power.read_state() {
-                        self.power_state = state;
-                    }
+                    self.refresh_power_state();
                     self.sync_tray();
                     (IpcResponse::Status(Box::new(self.status_snapshot())), false)
                 }
@@ -1321,9 +1650,7 @@ impl CoreApp {
                 .set_processor_settings(ac, boost_mode, min_state, max_state)
             {
                 Ok(()) => {
-                    if let Ok(state) = self.power.read_state() {
-                        self.power_state = state;
-                    }
+                    self.refresh_power_state();
                     (IpcResponse::Status(Box::new(self.status_snapshot())), false)
                 }
                 Err(err) => (
@@ -1460,9 +1787,7 @@ impl CoreApp {
                 ),
             },
             IpcRequest::RecaptureOemSnapshot => {
-                if let Ok(state) = self.power.read_state() {
-                    self.power_state = state;
-                }
+                self.refresh_power_state();
                 let snap = safety::capture_oem_snapshot(
                     &mut *self.backend,
                     &self.hardware,
@@ -1551,34 +1876,101 @@ impl CoreApp {
                 self.config.ryzenadj_cli_path = clean_cli;
 
                 if paths_changed && !self.is_mock {
-                    self.security = hardware::detect_security_status(
-                        self.config.ryzenadj_dll_path.as_deref(),
-                        self.config.ryzenadj_cli_path.as_deref(),
-                    );
-                    self.backend = backend::create_backend(false, &self.hardware, &self.security);
-                    self.capabilities = hardware::effective_capabilities(
-                        self.hardware.family,
-                        self.backend.status().available,
-                    );
+                    self.reload_backend();
                 }
 
                 self.save_config();
                 (IpcResponse::Status(Box::new(self.status_snapshot())), false)
             }
-            IpcRequest::SetOsdConfig { .. }
-            | IpcRequest::ToggleOsd
-            | IpcRequest::SetPowerAutomation { .. }
-            | IpcRequest::SetHotkeyConfig { .. }
-            | IpcRequest::SetWatchdogConfig { .. }
-            | IpcRequest::ListRunningApps
-            | IpcRequest::ExportFullConfigToml
-            | IpcRequest::ImportFullConfigToml { .. } => (
-                IpcResponse::Error {
-                    code: "not_implemented".into(),
-                    message: "Pending core feature integration.".into(),
-                },
-                false,
-            ),
+            IpcRequest::SetOsdConfig { config } => {
+                self.set_osd_config(config);
+                (IpcResponse::Status(Box::new(self.status_snapshot())), false)
+            }
+            IpcRequest::ToggleOsd => {
+                self.toggle_osd();
+                (IpcResponse::Status(Box::new(self.status_snapshot())), false)
+            }
+            IpcRequest::SetPowerAutomation { config } => {
+                if self.config.power_automation != config {
+                    self.low_battery_triggered = false;
+                }
+                self.config.power_automation = config;
+                config::normalize_config(&mut self.config);
+                self.save_config();
+                self.refresh_power_state();
+                self.evaluate_power_automation();
+                (IpcResponse::Status(Box::new(self.status_snapshot())), false)
+            }
+            IpcRequest::SetHotkeyConfig { config } => {
+                self.config.hotkeys = config;
+                config::normalize_config(&mut self.config);
+                self.save_config();
+                if let Some(tray) = &self.tray_handle {
+                    tray.update_hotkeys(self.config.hotkeys.clone());
+                }
+                (IpcResponse::Status(Box::new(self.status_snapshot())), false)
+            }
+            IpcRequest::SetWatchdogConfig { config } => {
+                self.config.watchdog = config;
+                config::normalize_config(&mut self.config);
+                self.save_config();
+                (IpcResponse::Status(Box::new(self.status_snapshot())), false)
+            }
+            IpcRequest::ListRunningApps => {
+                let apps = if self.is_mock {
+                    [
+                        (
+                            1540,
+                            "Code.exe",
+                            r"C:\Program Files\Microsoft VS Code\Code.exe",
+                            "Visual Studio Code",
+                        ),
+                        (
+                            2684,
+                            "firefox.exe",
+                            r"C:\Program Files\Mozilla Firefox\firefox.exe",
+                            "Mozilla Firefox",
+                        ),
+                        (
+                            4120,
+                            "notepad.exe",
+                            r"C:\Windows\System32\notepad.exe",
+                            "Notes - Notepad",
+                        ),
+                    ]
+                    .into_iter()
+                    .map(|(pid, exe, path, title)| RunningAppInfo {
+                        pid,
+                        exe_name: exe.into(),
+                        full_path: path.into(),
+                        window_title: title.into(),
+                    })
+                    .collect()
+                } else {
+                    events::list_running_apps()
+                };
+                (IpcResponse::RunningApps { apps }, false)
+            }
+            IpcRequest::ExportFullConfigToml => {
+                let response = match config::encode_config(&self.config) {
+                    Ok(toml_content) => IpcResponse::ExportedConfigToml { toml_content },
+                    Err(err) => IpcResponse::Error {
+                        code: "config_export_failed".into(),
+                        message: err.to_string(),
+                    },
+                };
+                (response, false)
+            }
+            IpcRequest::ImportFullConfigToml { toml_content } => {
+                let response = match self.import_full_config(&toml_content) {
+                    Ok(()) => IpcResponse::Status(Box::new(self.status_snapshot())),
+                    Err((code, message)) => IpcResponse::Error {
+                        code: code.into(),
+                        message,
+                    },
+                };
+                (response, false)
+            }
             IpcRequest::Shutdown => (
                 IpcResponse::Ok {
                     message: "Core shutting down.".into(),
@@ -1606,14 +1998,47 @@ where
         .expect("spawn relay thread")
 }
 
+fn acquire_daemon_instance(
+    mutex_name: &str,
+    pipe_name: &str,
+    replace_instance: bool,
+) -> Result<SingleInstanceGuard, CoreError> {
+    match SingleInstanceGuard::acquire(mutex_name) {
+        Err(CoreError::AlreadyRunning) if replace_instance => {}
+        result => return result,
+    }
+
+    let _ = send_ipc_request(pipe_name, &IpcRequest::Shutdown);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        thread::sleep(
+            Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())),
+        );
+        match SingleInstanceGuard::acquire(mutex_name) {
+            Err(CoreError::AlreadyRunning) if Instant::now() < deadline => {}
+            result => return result,
+        }
+    }
+}
+
 /// Runs the core daemon with Win32 system tray, event hooks, and Named Pipe IPC.
 pub fn run_daemon(is_mock: bool, explicit_config: Option<&Path>) -> Result<(), CoreError> {
-    let mutex_name = if is_mock {
-        "Local\\RyzenTunerzMockMutex"
+    run_daemon_with_options(is_mock, explicit_config, false, false)
+}
+
+fn run_daemon_with_options(
+    is_mock: bool,
+    explicit_config: Option<&Path>,
+    open_ui: bool,
+    replace_instance: bool,
+) -> Result<(), CoreError> {
+    let (mutex_name, pipe_name) = if is_mock {
+        ("Local\\RyzenTunerzMockMutex", MOCK_PIPE_NAME)
     } else {
-        "Local\\RyzenTunerzMutex"
+        ("Local\\RyzenTunerzMutex", PIPE_NAME)
     };
-    let _single_instance = SingleInstanceGuard::acquire(mutex_name)?;
+    let _single_instance = acquire_daemon_instance(mutex_name, pipe_name, replace_instance)?;
+    let shutdown_event = ShutdownEvent::create(pipe_name)?;
 
     let mut app = CoreApp::new(is_mock, explicit_config)?;
     let (core_tx, core_rx) = mpsc::channel::<CoreMsg>();
@@ -1626,7 +2051,6 @@ pub fn run_daemon(is_mock: bool, explicit_config: Option<&Path>) -> Result<(), C
         .map_err(|e| CoreError::Tray(e.to_string()))?;
     app.set_tray_handle(tray_handle);
 
-    let pipe_name = if is_mock { MOCK_PIPE_NAME } else { PIPE_NAME };
     let mut ipc_server: IpcServerHandle =
         spawn_ipc_server(pipe_name, ipc_tx).map_err(|e| CoreError::Ipc(e.to_string()))?;
 
@@ -1644,40 +2068,74 @@ pub fn run_daemon(is_mock: bool, explicit_config: Option<&Path>) -> Result<(), C
     );
     let _ipc_relay = spawn_relay("RyzenTunerz IPC relay", ipc_rx, core_tx, CoreMsg::Ipc);
 
-    let mut next_adaptive_deadline: Option<Instant> = None;
+    app.evaluate_power_automation();
+    app.set_osd_window_allowed(true);
+    if open_ui {
+        app.launch_ui_process();
+    }
+
+    let mut next_adaptive_deadline = None;
+    let mut next_watchdog_deadline = None;
+    let mut next_osd_deadline = None;
 
     loop {
-        let msg = if app.config.adaptive.enabled {
-            let now = Instant::now();
+        let now = Instant::now();
+        if app.config.adaptive.enabled {
             let deadline = next_adaptive_deadline
                 .get_or_insert_with(|| now + Duration::from_millis(app.adaptive_interval_ms()));
-            let timeout = deadline.saturating_duration_since(now);
-            if timeout.is_zero() {
+            if *deadline <= now {
                 app.run_adaptive_step(now_unix_ms());
-                next_adaptive_deadline =
-                    Some(Instant::now() + Duration::from_millis(app.adaptive_interval_ms()));
-                continue;
-            }
-            match core_rx.recv_timeout(timeout) {
-                Ok(m) => Some(m),
-                Err(RecvTimeoutError::Timeout) => {
-                    app.run_adaptive_step(now_unix_ms());
-                    next_adaptive_deadline =
-                        Some(Instant::now() + Duration::from_millis(app.adaptive_interval_ms()));
-                    continue;
-                }
-                Err(RecvTimeoutError::Disconnected) => break,
+                *deadline = Instant::now() + Duration::from_millis(app.adaptive_interval_ms());
             }
         } else {
             next_adaptive_deadline = None;
-            match core_rx.recv() {
-                Ok(m) => Some(m),
-                Err(_) => break,
+        }
+        if app.config.watchdog.enabled {
+            let interval = Duration::from_secs(u64::from(app.config.watchdog.interval_s));
+            let deadline = next_watchdog_deadline.get_or_insert(now + interval);
+            if *deadline <= now {
+                app.run_watchdog_check();
+                *deadline = Instant::now() + interval;
             }
+        } else {
+            next_watchdog_deadline = None;
+        }
+        if app.osd.status().active {
+            let interval = Duration::from_millis(u64::from(app.config.osd.refresh_ms));
+            let deadline = next_osd_deadline.get_or_insert(now + interval);
+            if *deadline <= now {
+                app.tick_osd();
+                *deadline = Instant::now() + interval;
+            }
+        } else {
+            next_osd_deadline = None;
+        }
+
+        let next_deadline = [
+            next_adaptive_deadline,
+            next_watchdog_deadline,
+            next_osd_deadline,
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        let msg = match next_deadline {
+            Some(deadline) => {
+                match core_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(msg) => msg,
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            None => match core_rx.recv() {
+                Ok(msg) => msg,
+                Err(_) => break,
+            },
         };
 
-        let Some(msg) = msg else { continue };
         let prev_adaptive_enabled = app.config.adaptive.enabled;
+        let prev_watchdog_interval = app.config.watchdog.interval_s;
+        let prev_osd_interval = app.config.osd.refresh_ms;
         let should_quit = match msg {
             CoreMsg::Tray(cmd) => app.handle_tray_command(cmd),
             CoreMsg::System(evt) => {
@@ -1690,6 +2148,7 @@ pub fn run_daemon(is_mock: bool, explicit_config: Option<&Path>) -> Result<(), C
                     IpcRequest::SetAdaptiveConfig { .. }
                         | IpcRequest::RestoreOemSettings
                         | IpcRequest::ApplyProfile { .. }
+                        | IpcRequest::ImportFullConfigToml { .. }
                 );
                 let (resp, quit) = app.handle_ipc_request(env.request);
                 if adaptive_reconfigured {
@@ -1699,14 +2158,22 @@ pub fn run_daemon(is_mock: bool, explicit_config: Option<&Path>) -> Result<(), C
                 quit
             }
         };
-        if prev_adaptive_enabled != app.config.adaptive.enabled {
-            next_adaptive_deadline = None;
-        }
         if should_quit {
             break;
         }
+        if prev_adaptive_enabled != app.config.adaptive.enabled {
+            next_adaptive_deadline = None;
+        }
+        if prev_watchdog_interval != app.config.watchdog.interval_s {
+            next_watchdog_deadline = None;
+        }
+        if prev_osd_interval != app.config.osd.refresh_ms {
+            next_osd_deadline = None;
+        }
     }
 
+    unsafe { SetEvent(shutdown_event.0) };
+    app.shutdown_osd();
     ipc_server.shutdown();
     if let Some(tray) = app.tray_handle.take() {
         tray.quit();
@@ -1837,6 +2304,8 @@ pub fn run_from_args() -> Result<(), CoreError> {
     let mut is_status = false;
     let mut is_version = false;
     let mut is_help = false;
+    let mut open_ui = false;
+    let mut replace_instance = false;
     let mut config_path: Option<PathBuf> = None;
     let mut explicit_pipe: Option<String> = None;
 
@@ -1848,6 +2317,8 @@ pub fn run_from_args() -> Result<(), CoreError> {
             "--status" => is_status = true,
             "--version" | "-V" => is_version = true,
             "--help" | "-h" => is_help = true,
+            "--open-ui" => open_ui = true,
+            "--replace-instance" => replace_instance = true,
             "--portable" => {}
             "--config" => {
                 idx += 1;
@@ -1888,6 +2359,8 @@ pub fn run_from_args() -> Result<(), CoreError> {
         println!("  --status          Query active core daemon over Named Pipe IPC");
         println!("  --pipe <NAME>     Override IPC pipe endpoint for --status");
         println!("  --config <PATH>   Use explicit TOML configuration file");
+        println!("  --open-ui         Open Settings after the daemon starts");
+        println!("  --replace-instance  Stop the current daemon before starting");
         println!("  --portable        Prefer ryzentunerz.toml alongside executable");
         println!("  -V, --version     Print version");
         return Ok(());
@@ -1914,7 +2387,7 @@ pub fn run_from_args() -> Result<(), CoreError> {
         return Ok(());
     }
 
-    run_daemon(is_mock, config_path.as_deref())
+    run_daemon_with_options(is_mock, config_path.as_deref(), open_ui, replace_instance)
 }
 
 // Keep AppRule referenced cleanly for core orchestration modules
