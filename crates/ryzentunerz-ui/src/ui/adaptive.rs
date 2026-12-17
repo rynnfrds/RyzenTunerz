@@ -68,6 +68,55 @@ impl Workspace {
                 ui.weak("Inactive");
             }
         });
+        panel(ui, "Workload and strategy", |ui| {
+            let state = &s.adaptive_state;
+            status(ui, &format!("{:?}", state.workload), colors(ui).accent);
+            ui.add(
+                egui::ProgressBar::new(state.confidence.clamp(0.0, 1.0))
+                    .text(format!("Confidence {:.0}%", state.confidence * 100.0)),
+            );
+            ui.label(format!(
+                "Current / {}",
+                state.current_adjustment.as_deref().unwrap_or("Unavailable")
+            ));
+            ui.label(format!(
+                "Previous / {}",
+                state
+                    .previous_adjustment
+                    .as_deref()
+                    .unwrap_or("Unavailable")
+            ));
+            if !state.decision_reason.is_empty() {
+                ui.label(&state.decision_reason);
+            }
+            ui.monospace(format!(
+                "Cooldown {:.1} s",
+                state.cooldown_remaining_ms as f64 / 1000.0
+            ));
+            egui::ComboBox::from_label("Strategy")
+                .selected_text(format!("{:?}", a.strategy))
+                .show_ui(ui, |ui| {
+                    use AdaptiveStrategy::*;
+                    for (choice, label) in [
+                        (Balanced, "Balanced"),
+                        (PreferGpu, "Prefer GPU"),
+                        (PreferCpu, "Prefer CPU"),
+                        (QuietThermal, "Quiet thermal"),
+                        (BatterySaver, "Battery saver"),
+                    ] {
+                        ui.selectable_value(&mut a.strategy, choice, label);
+                    }
+                });
+            ui.checkbox(&mut a.igpu_balance_enabled, "iGPU-aware power balance");
+            ui.add_enabled(
+                s.power.windows_capabilities.epp,
+                egui::Checkbox::new(&mut a.allow_epp_adaptation, "Allow EPP adaptation"),
+            );
+            ui.add_enabled(
+                s.power.windows_capabilities.boost_mode,
+                egui::Checkbox::new(&mut a.allow_boost_adaptation, "Allow boost adaptation"),
+            );
+        });
         ui.columns(2, |cols| {
             panel(&mut cols[0], "Temperature & CPU load", |ui| {
                 egui::Grid::new("hysteresis").show(ui, |ui| {

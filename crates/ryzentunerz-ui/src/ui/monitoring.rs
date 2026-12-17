@@ -1,23 +1,11 @@
 use super::*;
 
-const SAMPLES: usize = 60;
-
-pub fn record(history: &mut VecDeque<TelemetrySnapshot>, t: &TelemetrySnapshot) {
-    if let Some(last) = history.back() {
-        if t.source != last.source || t.timestamp_unix_ms < last.timestamp_unix_ms {
-            history.clear();
-        } else if t.timestamp_unix_ms == last.timestamp_unix_ms {
-            return;
-        }
-    }
-    if history.len() == SAMPLES {
-        history.pop_front();
-    }
-    history.push_back(t.clone());
-}
+#[cfg(test)]
+use charts::MAX_HISTORY as SAMPLES;
+pub use charts::record;
 
 type Reading = fn(&TelemetrySnapshot) -> Option<f32>;
-const METRICS: [(&str, &str, &str, Reading); 4] = [
+const METRICS: [(&str, &str, &str, Reading); 12] = [
     (
         "CPU usage",
         "CPU Utilization (%): Overall Windows processor load measured via GetSystemTimes.",
@@ -47,59 +35,52 @@ const METRICS: [(&str, &str, &str, Reading); 4] = [
         "MHz",
         |t| t.igpu_clk_mhz,
     ),
+    ("GPU usage", "GPU utilization", "%", |t| {
+        t.igpu_util_percent.or(t.dgpu_util_percent)
+    }),
+    ("GPU temperature", "GPU temperature sensor", "C", |t| {
+        t.igpu_temp_c.or(t.dgpu_temp_c)
+    }),
+    (
+        "CPU average clock",
+        "Average CPU effective frequency",
+        "MHz",
+        |t| t.core_avg_clk_mhz,
+    ),
+    (
+        "CPU peak clock",
+        "Peak CPU effective frequency",
+        "MHz",
+        |t| t.core_max_clk_mhz,
+    ),
+    ("STAPM", "Sustained package power", "W", |t| t.stapm_value_w),
+    ("PPT slow", "Slow package power", "W", |t| t.slow_value_w),
+    ("PPT fast", "Fast package power", "W", |t| t.fast_value_w),
+    (
+        "Battery rate",
+        "Positive when charging, negative when discharging",
+        "W",
+        |t| t.battery_rate_mw.map(|rate| rate as f32 / 1000.0),
+    ),
 ];
 
-fn sparklines(ui: &mut Ui, s: &CoreStatusSnapshot, history: &VecDeque<TelemetrySnapshot>) {
-    let source = match s.telemetry.as_ref().map(|t| t.source) {
-        Some(TelemetrySource::Mock) => "Mock Mode",
-        Some(TelemetrySource::PmTableAndWin32) => "Hardware sensors + Windows",
-        Some(TelemetrySource::Win32Only) => "Windows only",
-        None if s.is_mock => "Mock Mode",
-        None => "Unavailable",
-    };
-    ui.weak(format!(
-        "Telemetry source   /   {source}      •      Last {SAMPLES} samples"
-    ));
-    for row in METRICS.chunks(2) {
+pub(super) fn trends(
+    ui: &mut Ui,
+    history: &VecDeque<TelemetrySnapshot>,
+    seconds: u32,
+    count: usize,
+) {
+    let end = history.back().map_or(0, |t| t.timestamp_unix_ms);
+    let start = end.saturating_sub(u64::from(seconds) * 1000);
+    for row in METRICS[..count].chunks(2) {
         ui.columns(2, |cols| {
             for (col, &(name, help, unit, read)) in cols.iter_mut().zip(row) {
                 panel_with_tip(col, name, help, |ui| {
-                    let value = s.telemetry.as_ref().and_then(read);
-                    ui.label(
-                        RichText::new(numeric(value.map(f64::from), unit))
-                            .monospace()
-                            .size(22.0),
-                    );
-                    let (rect, _) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), 68.0),
-                        egui::Sense::hover(),
-                    );
-                    let c = colors(ui);
-                    let painter = ui.painter_at(rect);
-                    painter.hline(rect.x_range(), rect.bottom() - 1.0, (1.0, c.line));
-                    let points: Vec<_> = history
+                    let points = history
                         .iter()
-                        .map(|t| read(t).filter(|x| x.is_finite()))
-                        .collect();
-                    let high = points.iter().flatten().copied().fold(1.0, f32::max);
-                    let scale = if unit == "%" { 100.0 } else { high };
-                    let mut prev = None;
-                    for (i, v) in points.iter().enumerate() {
-                        let pos = v.map(|v| {
-                            egui::pos2(
-                                rect.right()
-                                    - rect.width() * (points.len() - 1 - i) as f32
-                                        / (SAMPLES - 1) as f32,
-                                rect.bottom()
-                                    - 2.0
-                                    - (rect.height() - 4.0) * (v / scale).clamp(0.0, 1.0),
-                            )
-                        });
-                        if let (Some(a), Some(b)) = (prev, pos) {
-                            painter.line_segment([a, b], (1.5, c.ink));
-                        }
-                        prev = pos;
-                    }
+                        .filter(|t| t.timestamp_unix_ms >= start)
+                        .map(|t| (t.timestamp_unix_ms, read(t)));
+                    charts::line_chart(ui, points, (start, end), unit, 68.0, true);
                 });
             }
         });
@@ -143,7 +124,68 @@ fn events(ui: &mut Ui, s: &CoreStatusSnapshot) {
 
 impl Workspace {
     pub(super) fn monitoring(&mut self, ui: &mut Ui, s: &CoreStatusSnapshot) {
-        sparklines(ui, s, &self.history);
+        if self.history_window == 0 {
+            self.history_window = 60;
+        }
+        ui.horizontal_wrapped(|ui| {
+            segmented_control(
+                ui,
+                &mut self.history_window,
+                &[(30, "30s"), (60, "60s"), (180, "180s"), (300, "300s")],
+            );
+            let paused = self.paused_history.is_some();
+            if ui.button(if paused { "Resume" } else { "Pause" }).clicked() {
+                self.paused_history = if paused {
+                    None
+                } else {
+                    Some(self.history.clone())
+                };
+            }
+            if let Some(t) = s.telemetry.as_ref() {
+                ui.weak(format!("{:?} / GPU {:?}", t.source, t.gpu_telemetry_source));
+            } else {
+                ui.weak("Telemetry unavailable");
+            }
+        });
+        let history = self.paused_history.as_ref().unwrap_or(&self.history);
+        trends(ui, history, self.history_window, METRICS.len());
+        if let Some(t) = history.back().or(s.telemetry.as_ref()) {
+            panel(ui, "Per-core utilization and clock", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (i, utilization) in t.per_core_util_percent.iter().enumerate() {
+                        let clock = t.per_core_clk_mhz.get(i).copied().map(f64::from);
+                        ui.monospace(format!(
+                            "CPU {i}  {utilization:.0}%  {}",
+                            numeric(clock, "MHz")
+                        ));
+                    }
+                    if t.per_core_util_percent.is_empty() {
+                        ui.weak("Per-core sensors unavailable");
+                    }
+                });
+            });
+            panel(ui, "Limit utilization", |ui| {
+                for (name, draw, limit) in [
+                    ("STAPM", t.stapm_value_w, t.stapm_limit_w),
+                    ("PPT slow", t.slow_value_w, t.slow_limit_w),
+                    ("PPT fast", t.fast_value_w, t.fast_limit_w),
+                    ("CPU TDC", t.tdc_vdd_a, t.tdc_vdd_limit_a),
+                    ("CPU EDC", t.edc_vdd_a, t.edc_vdd_limit_a),
+                    ("SoC TDC", t.tdc_soc_a, t.tdc_soc_limit_a),
+                    ("SoC EDC", t.edc_soc_a, t.edc_soc_limit_a),
+                ] {
+                    if let Some((draw, limit)) = draw.zip(limit).filter(|(_, limit)| *limit > 0.0) {
+                        let ratio = draw / limit;
+                        ui.add(
+                            egui::ProgressBar::new(ratio.clamp(0.0, 1.0))
+                                .text(format!("{name} / {:.0}%", ratio * 100.0)),
+                        );
+                    } else {
+                        ui.weak(format!("{name} / Unavailable"));
+                    }
+                }
+            });
+        }
         self.overlay(ui, s);
         events(ui, s);
     }
@@ -264,7 +306,7 @@ mod tests {
     #[test]
     fn history_is_bounded_and_deduplicated() {
         let mut samples = VecDeque::new();
-        for i in 1..=80 {
+        for i in 1..=SAMPLES as u64 + 20 {
             let t = TelemetrySnapshot {
                 timestamp_unix_ms: i,
                 ..Default::default()
@@ -272,7 +314,7 @@ mod tests {
             record(&mut samples, &t);
             record(&mut samples, &t);
         }
-        assert_eq!(samples.len(), 60);
+        assert_eq!(samples.len(), SAMPLES);
         assert_eq!(samples.front().unwrap().timestamp_unix_ms, 21);
     }
 }

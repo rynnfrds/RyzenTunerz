@@ -1,13 +1,19 @@
 mod adaptive;
 mod app_profiles;
+mod autotune;
+mod benchmarks;
+mod diagnostics;
+mod gpu_tuning;
+mod hardware_info;
 mod monitoring;
 mod overview;
 mod power_tuning;
 mod settings;
 #[cfg(test)]
 mod tests;
-mod theme;
+mod windows_power;
 
+use crate::design::*;
 use crate::{
     file_dialog::{self, Dialog},
     ipc_client::{Client, Connect},
@@ -15,7 +21,6 @@ use crate::{
 use egui::{self, RichText, Ui};
 use ryzentunerz_common::*;
 use std::collections::VecDeque;
-use theme::*;
 
 pub fn run() -> eframe::Result<()> {
     let mut mode = Connect::Live;
@@ -57,19 +62,31 @@ pub fn run() -> eframe::Result<()> {
 enum Page {
     #[default]
     Overview,
+    Monitoring,
     Tuning,
     Adaptive,
     Rules,
-    Monitoring,
+    WindowsPower,
+    Gpu,
+    Diagnostics,
+    Benchmarks,
+    AutoTune,
+    Hardware,
     Settings,
 }
 
-const PAGES: [(Page, &str); 6] = [
+const PAGES: [(Page, &str); 12] = [
     (Page::Overview, "Overview"),
+    (Page::Monitoring, "Live Monitoring"),
     (Page::Tuning, "Power Tuning"),
-    (Page::Adaptive, "Adaptive Performance"),
-    (Page::Rules, "Application Profiles"),
-    (Page::Monitoring, "Monitoring"),
+    (Page::Adaptive, "Adaptive"),
+    (Page::Rules, "Game Profiles"),
+    (Page::WindowsPower, "Windows Power"),
+    (Page::Gpu, "GPU Tuning"),
+    (Page::Diagnostics, "Diagnostics"),
+    (Page::Benchmarks, "Benchmarks"),
+    (Page::AutoTune, "AutoTune"),
+    (Page::Hardware, "Hardware Info"),
     (Page::Settings, "Settings"),
 ];
 
@@ -79,7 +96,18 @@ struct Workspace {
     selected: String,
     select_active_on_status: bool,
     profile: Option<Profile>,
-    processor: [Option<WindowsPowerConfig>; 2],
+    processor: [Option<AdvancedProcessorPowerRequest>; 2],
+    dc: bool,
+    collapsed: bool,
+    history_window: u32,
+    paused_history: Option<VecDeque<TelemetrySnapshot>>,
+    gpu_settings: Option<Adlx3DSettings>,
+    benchmark: Option<BenchmarkConfig>,
+    benchmark_selection: String,
+    autotune: Option<AutoTuneConfig>,
+    recommendation_name: String,
+    background: Option<(BackgroundEfficiencyConfig, String)>,
+    targets: Vec<RunningAppInfo>,
     adaptive: Option<AdaptiveConfig>,
     osd: Option<OsdConfig>,
     power_automation: Option<PowerAutomationConfig>,
@@ -87,7 +115,7 @@ struct Workspace {
     watchdog: Option<WatchdogConfig>,
     rule: Option<AppRule>,
     running_picker: Option<app_profiles::RunningAppPicker>,
-    paths: Option<[String; 2]>,
+    paths: Option<[String; 3]>,
     history: VecDeque<TelemetrySnapshot>,
     confirmation: Option<(&'static str, &'static str, IpcRequest)>,
     request: Option<IpcRequest>,
@@ -113,21 +141,10 @@ impl Workspace {
         let Some((title, message, _)) = self.confirmation.as_ref() else {
             return;
         };
-        let modal = egui::Modal::new(ui.make_persistent_id("confirmation")).show(ui.ctx(), |ui| {
-            ui.set_width(400.0);
-            ui.heading(*title);
-            ui.label(*message);
-            ui.horizontal(|ui| {
-                if ui.button("Cancel").clicked() {
-                    ui.close();
-                }
-                primary(ui, "Confirm")
-            })
-            .inner
-        });
-        if modal.inner {
+        let (confirmed, closed) = confirm_modal(ui, title, message);
+        if confirmed {
             self.request = self.confirmation.take().map(|(_, _, request)| request);
-        } else if modal.should_close() {
+        } else if closed {
             self.confirmation = None;
         }
     }
@@ -149,6 +166,8 @@ impl Workspace {
                     self.rule = None;
                 }
             }
+            IpcRequest::SetAdlx3DSettings { .. } => self.gpu_settings = None,
+            IpcRequest::SetBackgroundEfficiencyConfig { .. } => self.background = None,
             IpcRequest::SetAdaptiveConfig { .. } => self.adaptive = None,
             IpcRequest::SetOsdConfig { .. } => self.osd = None,
             IpcRequest::SetPowerAutomation { .. } => self.power_automation = None,
@@ -158,6 +177,8 @@ impl Workspace {
                 self.select_active_on_status = true;
                 self.profile = None;
                 self.processor = [None, None];
+                self.background = None;
+                self.gpu_settings = None;
                 self.adaptive = None;
                 self.osd = None;
                 self.power_automation = None;
@@ -167,16 +188,18 @@ impl Workspace {
                 self.running_picker = None;
                 self.paths = None;
             }
-            IpcRequest::SetProcessorPowerSettings { ac, .. } => {
+            IpcRequest::SetAdvancedProcessorPower { ac, .. } => {
                 self.processor[usize::from(!ac)] = None
             }
             IpcRequest::UpdateSettings {
                 ryzenadj_cli_path,
                 ryzenadj_dll_path,
+                presentmon_path,
                 ..
             } if self.paths.as_ref().is_some_and(|paths| {
                 paths[0].trim() == ryzenadj_dll_path.as_deref().unwrap_or_default()
                     && paths[1].trim() == ryzenadj_cli_path.as_deref().unwrap_or_default()
+                    && paths[2].trim() == presentmon_path.as_deref().unwrap_or_default()
             }) =>
             {
                 self.paths = None;
@@ -185,26 +208,94 @@ impl Workspace {
         }
     }
 
+    fn quick_profile(&mut self, ui: &mut Ui, s: &CoreStatusSnapshot) {
+        egui::ComboBox::from_id_salt("quick_profile")
+            .width(100.0)
+            .selected_text(profile_name(s, &s.active_profile_id))
+            .show_ui(ui, |ui| {
+                for profile in &s.config.profiles {
+                    if ui
+                        .selectable_label(profile.id == s.active_profile_id, &profile.name)
+                        .clicked()
+                    {
+                        self.queue(IpcRequest::ApplyProfile {
+                            profile_id: profile.id.clone(),
+                        });
+                    }
+                }
+            });
+    }
+
+    fn target_picker(&mut self, ui: &mut Ui, target: &mut String, pid: &mut Option<u32>) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Target executable");
+            if ui
+                .add(egui::TextEdit::singleline(target).desired_width(156.0))
+                .changed()
+            {
+                *pid = None;
+            }
+            if ui.button("Find running apps").clicked() {
+                self.queue(IpcRequest::ListRunningApps);
+            }
+            if !self.targets.is_empty() {
+                egui::ComboBox::from_id_salt("capture_target")
+                    .selected_text("Running apps")
+                    .show_ui(ui, |ui| {
+                        for app in &self.targets {
+                            if ui
+                                .selectable_label(
+                                    *pid == Some(app.pid),
+                                    format!("{} ({})", app.exe_name, app.pid),
+                                )
+                                .clicked()
+                            {
+                                target.clone_from(&app.exe_name);
+                                *pid = Some(app.pid);
+                            }
+                        }
+                    });
+            }
+        });
+    }
+
     fn content(&mut self, ui: &mut Ui, s: &CoreStatusSnapshot) {
         let c = colors(ui);
         egui::Panel::left("sidebar")
             .resizable(false)
-            .exact_size(208.0)
-            .frame(egui::Frame::new().inner_margin(12).fill(c.paper))
+            .exact_size(if self.collapsed { 52.0 } else { 204.0 })
+            .frame(egui::Frame::new().inner_margin(8).fill(c.sidebar))
             .show(ui, |ui| {
-                ui.add_space(8.0);
-                ui.label(RichText::new("RyzenTunerz").strong().size(22.0));
-                ui.add_space(16.0);
-                for (page, name) in PAGES {
-                    let active = page == self.page;
-                    let b = egui::Button::selectable(
-                        active,
-                        RichText::new(name).color(if active { c.ink } else { c.muted }),
-                    )
-                    .sense(egui::Sense::click());
-                    if ui.add_sized([ui.available_width(), 36.0], b).clicked() {
+                ui.add_space(4.0);
+                let toggle = if self.collapsed { ">" } else { "<" };
+                if ui.button(toggle).on_hover_text("Toggle sidebar").clicked() {
+                    self.collapsed = !self.collapsed;
+                }
+                if !self.collapsed {
+                    ui.label(RichText::new("RyzenTunerz").strong().size(18.0));
+                }
+                for (index, (page, name)) in PAGES.into_iter().enumerate() {
+                    let group = match index {
+                        0 => Some("Workspace"),
+                        2 => Some("Performance"),
+                        7 => Some("Analysis"),
+                        10 => Some("System"),
+                        _ => None,
+                    };
+                    if let Some(group) = group {
+                        ui.add_space(4.0);
+                        if !self.collapsed {
+                            ui.weak(group);
+                        }
+                    }
+                    if icons::navigation(ui, index, name, self.collapsed, self.page == page)
+                        .clicked()
+                    {
                         self.page = page;
                     }
+                }
+                if self.collapsed {
+                    return;
                 }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                     if !s.version.is_empty() {
@@ -217,9 +308,18 @@ impl Workspace {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(c.canvas).inner_margin(16))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.heading(PAGES[self.page as usize].1);
-                    ui.add_space(4.0);
+                    self.quick_profile(ui, s);
+                    if let Some(percent) = s.power.battery_percent {
+                        let source = if s.power.ac_online { "AC" } else { "Battery" };
+                        let rate = s.telemetry.as_ref().and_then(|t| t.battery_rate_mw)
+                            .or(s.power.battery_rate_mw);
+                        let rate = rate.map(|v| format!(" / {:+.1} W", f64::from(v) / 1000.0)).unwrap_or_default();
+                        status(ui, &format!("{source} / {percent}%{rate}"), c.muted);
+                    } else if s.power.ac_online {
+                        status(ui, "AC", c.muted);
+                    }
                     if s.is_mock || s.backend.kind == BackendKind::Mock {
                         status(ui, "Mock Mode", c.muted);
                     } else if s.backend.kind == BackendKind::PowerOnly || !s.backend.available {
@@ -259,28 +359,27 @@ impl Workspace {
                 {
                     ui.colored_label(c.warning, reason);
                 }
-                if let Some((error, msg)) = &self.notice {
-                    let dismiss = ui
-                        .horizontal_wrapped(|ui| {
-                            let dismiss = ui.small_button("Dismiss").clicked();
-                            ui.colored_label(if *error { c.error } else { c.ok }, msg);
-                            dismiss
-                        })
-                        .inner;
-                    if dismiss {
-                        self.notice = None;
-                    }
+                if let Some((error, msg)) = &self.notice
+                    && toast_banner(ui, msg, *error)
+                {
+                    self.notice = None;
                 }
                 egui::ScrollArea::vertical()
                     .id_salt(PAGES[self.page as usize].1)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         match self.page {
-                            Page::Overview => overview::show(ui, s),
+                            Page::Overview => self.overview(ui, s),
                             Page::Tuning => self.tuning(ui, s),
                             Page::Adaptive => self.adaptive(ui, s),
                             Page::Rules => self.rules(ui, s),
                             Page::Monitoring => self.monitoring(ui, s),
+                            Page::WindowsPower => self.windows_power(ui, s),
+                            Page::Gpu => self.gpu_tuning(ui, s),
+                            Page::Diagnostics => self.diagnostics(ui, s),
+                            Page::Benchmarks => self.benchmarks(ui, s),
+                            Page::AutoTune => self.autotune(ui, s),
+                            Page::Hardware => hardware_info::show(ui, s),
                             Page::Settings => self.settings(ui, s),
                         }
                         ui.add_space(12.0);
@@ -349,6 +448,14 @@ impl App {
                         self.theme = s.config.theme;
                         apply_theme(ctx, self.theme);
                     }
+                    if !s
+                        .config
+                        .profiles
+                        .iter()
+                        .any(|p| p.id == self.screen.selected)
+                    {
+                        self.screen.selected.clear();
+                    }
                     if let Some(t) = &s.telemetry {
                         monitoring::record(&mut self.screen.history, t);
                     }
@@ -403,6 +510,7 @@ impl App {
                 }
                 Ok(IpcResponse::RunningApps { apps }) => {
                     self.pending = None;
+                    self.screen.targets.clone_from(&apps);
                     if let Some(picker) = &mut self.screen.running_picker {
                         picker.apps = apps;
                         picker.loading = false;
@@ -462,8 +570,7 @@ impl App {
                             }
                         }
                     } else {
-                        ui.spinner();
-                        ui.label("Loading...");
+                        ui.label("Connecting to Core...");
                     }
                 });
             });

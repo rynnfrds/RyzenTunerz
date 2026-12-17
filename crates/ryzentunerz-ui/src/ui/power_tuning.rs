@@ -406,63 +406,161 @@ impl Workspace {
                 let t = &mut profile.tuning;
                 let max = family.max_safe_stapm_mw();
                 let ppt = family.max_safe_ppt_mw();
-                egui::Grid::new("limits")
-                    .spacing([24.0, 8.0])
-                    .show(ui, |ui| {
-                        parameter(
+                section_header(ui, "Standard power and thermal limits");
+                let live = s.telemetry.as_ref();
+                let oem = s.config.oem_snapshot.as_ref().map(|o| &o.tuning);
+                compact_table(
+                    ui,
+                    "limits",
+                    &["Limit", "Hardware", "OEM", "Requested", "Status"],
+                    |ui| {
+                        slider_control(
                             ui,
-                            "Sustained power (mW)",
-                            "STAPM Limit (Skin Temperature Aware Power Management): Long-term average APU wattage budget (1000 mW = 1 W). Must not exceed Medium burst power.",
-                            &mut t.stapm_limit_mw,
-                            MIN_POWER_LIMIT_MW..=max,
-                            15000,
-                            active && c.stapm_limit,
+                            SliderControl {
+                                label: "STAPM",
+                                help: "Long-term APU power ceiling.",
+                                unit: "mW",
+                                actual: live
+                                    .and_then(|t| t.stapm_limit_w)
+                                    .map(|v| f64::from(v) * 1000.0),
+                                baseline: oem.and_then(|t| t.stapm_limit_mw).map(f64::from),
+                                slot: &mut t.stapm_limit_mw,
+                                range: MIN_POWER_LIMIT_MW..=max,
+                                initial: 15000,
+                                available: active,
+                                supported: c.stapm_limit,
+                                apply_status: s
+                                    .requested_vs_actual
+                                    .as_ref()
+                                    .and_then(|r| {
+                                        r.entries.iter().find(|e| e.name == "stapm_limit_mw")
+                                    })
+                                    .map(|e| e.status),
+                            },
                         );
-                        parameter(
+                        slider_control(
                             ui,
-                            "Short burst power (mW)",
-                            "Fast PPT Limit (Package Power Tracking Fast): Short transient wattage peak for a few seconds. Must satisfy Short burst >= Medium burst.",
-                            &mut t.fast_limit_mw,
-                            MIN_POWER_LIMIT_MW..=ppt,
-                            25000,
-                            active && c.fast_limit,
+                            SliderControl {
+                                label: "Slow PPT",
+                                help: "Medium-duration package power ceiling.",
+                                unit: "mW",
+                                actual: live
+                                    .and_then(|t| t.slow_limit_w)
+                                    .map(|v| f64::from(v) * 1000.0),
+                                baseline: oem.and_then(|t| t.slow_limit_mw).map(f64::from),
+                                slot: &mut t.slow_limit_mw,
+                                range: MIN_POWER_LIMIT_MW..=ppt,
+                                initial: 20000,
+                                available: active,
+                                supported: c.slow_limit,
+                                apply_status: s
+                                    .requested_vs_actual
+                                    .as_ref()
+                                    .and_then(|r| {
+                                        r.entries.iter().find(|e| e.name == "slow_limit_mw")
+                                    })
+                                    .map(|e| e.status),
+                            },
                         );
-                        parameter(
+                        slider_control(
                             ui,
-                            "Medium burst power (mW)",
-                            "Slow PPT Limit (Package Power Tracking Slow): Medium-duration wattage bridged between bursts and sustained power (Sustained <= Medium <= Short).",
-                            &mut t.slow_limit_mw,
-                            MIN_POWER_LIMIT_MW..=ppt,
-                            20000,
-                            active && c.slow_limit,
+                            SliderControl {
+                                label: "Fast PPT",
+                                help: "Short-duration package power ceiling.",
+                                unit: "mW",
+                                actual: live
+                                    .and_then(|t| t.fast_limit_w)
+                                    .map(|v| f64::from(v) * 1000.0),
+                                baseline: oem.and_then(|t| t.fast_limit_mw).map(f64::from),
+                                slot: &mut t.fast_limit_mw,
+                                range: MIN_POWER_LIMIT_MW..=ppt,
+                                initial: 25000,
+                                available: active,
+                                supported: c.fast_limit,
+                                apply_status: s
+                                    .requested_vs_actual
+                                    .as_ref()
+                                    .and_then(|r| {
+                                        r.entries.iter().find(|e| e.name == "fast_limit_mw")
+                                    })
+                                    .map(|e| e.status),
+                            },
                         );
-                        parameter(
+                        slider_control(
                             ui,
-                            "Max CPU temp (°C)",
-                            "Tctl Temperature Limit: CPU die thermal ceiling where the processor scales power and clocks down.",
-                            &mut t.tctl_temp_c,
-                            MIN_TCTL_TEMP_C..=family.max_safe_tctl_temp_c(),
-                            80,
-                            active && c.tctl_temp,
+                            SliderControl {
+                                label: "Tctl",
+                                help: "CPU thermal ceiling.",
+                                unit: "?C",
+                                actual: None,
+                                baseline: oem.and_then(|t| t.tctl_temp_c).map(f64::from),
+                                slot: &mut t.tctl_temp_c,
+                                range: MIN_TCTL_TEMP_C..=family.max_safe_tctl_temp_c(),
+                                initial: 80,
+                                available: active,
+                                supported: c.tctl_temp,
+                                apply_status: s
+                                    .requested_vs_actual
+                                    .as_ref()
+                                    .and_then(|r| {
+                                        r.entries.iter().find(|e| e.name == "tctl_temp_c")
+                                    })
+                                    .map(|e| e.status),
+                            },
                         );
-                        parameter(
+                        slider_control(
                             ui,
-                            "Sustained window (s)",
-                            "STAPM Time Constant: Time window in seconds governing how quickly sustained thermal budget accumulates.",
-                            &mut t.stapm_time_s,
-                            MIN_TIME_CONSTANT_S..=MAX_TIME_CONSTANT_S,
-                            100,
-                            active && c.stapm_time,
+                            SliderControl {
+                                label: "STAPM time",
+                                help: "Sustained thermal averaging window.",
+                                unit: "s",
+                                actual: None,
+                                baseline: oem.and_then(|t| t.stapm_time_s).map(f64::from),
+                                slot: &mut t.stapm_time_s,
+                                range: MIN_TIME_CONSTANT_S..=MAX_TIME_CONSTANT_S,
+                                initial: 100,
+                                available: active,
+                                supported: c.stapm_time,
+                                apply_status: s
+                                    .requested_vs_actual
+                                    .as_ref()
+                                    .and_then(|r| {
+                                        r.entries.iter().find(|e| e.name == "stapm_time_s")
+                                    })
+                                    .map(|e| e.status),
+                            },
                         );
-                        parameter(
+                        slider_control(
                             ui,
-                            "Burst duration (s)",
-                            "Slow PPT Time Constant: Duration in seconds controlling how long Medium burst holds before tapering to Sustained power.",
-                            &mut t.slow_time_s,
-                            MIN_TIME_CONSTANT_S..=MAX_TIME_CONSTANT_S,
-                            10,
-                            active && c.slow_time,
+                            SliderControl {
+                                label: "Slow PPT time",
+                                help: "Medium-duration burst window.",
+                                unit: "s",
+                                actual: None,
+                                baseline: oem.and_then(|t| t.slow_time_s).map(f64::from),
+                                slot: &mut t.slow_time_s,
+                                range: MIN_TIME_CONSTANT_S..=MAX_TIME_CONSTANT_S,
+                                initial: 10,
+                                available: active,
+                                supported: c.slow_time,
+                                apply_status: s
+                                    .requested_vs_actual
+                                    .as_ref()
+                                    .and_then(|r| {
+                                        r.entries.iter().find(|e| e.name == "slow_time_s")
+                                    })
+                                    .map(|e| e.status),
+                            },
                         );
+                    },
+                );
+                section_header(ui, "SMU power hint");
+                egui::Grid::new("smu_hint").show(ui, |ui| {
+                    cpu_power_hint(ui, &mut t.cpu_boost_hint, c, active)
+                });
+                section_header(ui, "Expert controls");
+                ui.colored_label(colors(ui).warning, "Current, clock and voltage changes can cause instability. Review the control limits and any required consent before applying.");
+                egui::Grid::new("expert_limits").spacing([12.0, 4.0]).show(ui, |ui| {
                         parameter(
                             ui,
                             "Graphics clock (MHz)",
@@ -573,7 +671,6 @@ impl Workspace {
                             1200,
                             active && c.fclk_clock_range && consent.igpu_clock_accepted,
                         );
-                        cpu_power_hint(ui, &mut t.cpu_boost_hint, c, active);
                     });
                 ui.horizontal_wrapped(|ui| {
                     if active
@@ -764,146 +861,6 @@ impl Workspace {
             }
         }
         overview::readback(ui, s);
-        self.windows_power(ui, s);
-    }
-
-    fn windows_power(&mut self, ui: &mut Ui, s: &CoreStatusSnapshot) {
-        let p = &s.power;
-        let c = &s.capabilities;
-        panel(ui, "Windows power management", |ui| {
-            egui::Grid::new("power")
-                .spacing([24.0, 8.0])
-                .show(ui, |ui| {
-                    label_with_tip(
-                        ui,
-                        "Windows Power Plan",
-                        "Selects the active Windows power scheme (for example Balanced or OEM Laptop). Separate from Power Mode overlays.",
-                    );
-                    ui.add_enabled_ui(
-                        c.windows_power_plan && !p.available_plans.is_empty(),
-                        |ui| {
-                            ComboBox::from_id_salt("plan")
-                                .selected_text(&p.active_plan_name)
-                                .show_ui(ui, |ui| {
-                                    for plan in &p.available_plans {
-                                        if ui
-                                            .selectable_label(
-                                                plan.guid == p.active_plan_guid,
-                                                &plan.name,
-                                            )
-                                            .clicked()
-                                        {
-                                            self.queue(IpcRequest::SetWindowsPowerPlan {
-                                                guid: plan.guid.clone(),
-                                            });
-                                        }
-                                    }
-                                });
-                        },
-                    );
-                    ui.end_row();
-                    label_with_tip(
-                        ui,
-                        "Windows Power Mode",
-                        "Windows power slider overlay (Best Power Efficiency, Balanced, Best Performance). Works on Balanced and Balanced-based power plans (such as Laptop).",
-                    );
-                    ui.add_enabled_ui(
-                        c.windows_power_mode && p.overlay_supported_on_active_plan,
-                        |ui| {
-                            ComboBox::from_id_salt("mode")
-                                .selected_text(p.active_power_mode.display_name())
-                                .show_ui(ui, |ui| {
-                                    for mode in MODES {
-                                        if ui
-                                            .selectable_label(
-                                                mode == p.active_power_mode,
-                                                mode.display_name(),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.queue(IpcRequest::SetWindowsPowerMode { mode });
-                                        }
-                                    }
-                                });
-                        },
-                    );
-                    ui.end_row();
-                });
-            if !p.overlay_supported_on_active_plan {
-                ui.colored_label(
-                    colors(ui).warning,
-                    "Power Mode is unavailable on High Performance or Power Saver plans. Switch to Balanced or a Balanced-based plan (such as Laptop).",
-                );
-            }
-            for (i, (label, current)) in [
-                (
-                    "AC   /   Plugged in",
-                    WindowsPowerConfig {
-                        boost_mode: p.ac_boost_mode,
-                        min_processor_state: p.ac_min_state,
-                        max_processor_state: p.ac_max_state,
-                        max_freq_mhz: p.ac_max_freq_mhz,
-                        min_parked_cores_pct: p.ac_min_parked_cores_pct,
-                        ..Default::default()
-                    },
-                ),
-                (
-                    "DC   /   Battery",
-                    WindowsPowerConfig {
-                        boost_mode: p.dc_boost_mode,
-                        min_processor_state: p.dc_min_state,
-                        max_processor_state: p.dc_max_state,
-                        max_freq_mhz: p.dc_max_freq_mhz,
-                        min_parked_cores_pct: p.dc_min_parked_cores_pct,
-                        ..Default::default()
-                    },
-                ),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                ui.separator();
-                ui.strong(format!("{label}    •    CPU boost & speed limits"));
-                let mut draft = self.processor[i].clone().unwrap_or_else(|| current.clone());
-                ui.push_id(label, |ui| {
-                    ui.add_enabled_ui(c.cpu_boost_mode || c.windows_power_plan, |ui| {
-                        windows_fields(ui, &mut draft, c)
-                    });
-                    let changed = draft != current;
-                    let valid = valid_windows_config(&draft)
-                        && (draft.boost_mode.is_some()
-                            || draft.min_processor_state.is_some()
-                            || draft.max_processor_state.is_some()
-                            || draft.max_freq_mhz.is_some()
-                            || draft.min_parked_cores_pct.is_some());
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(
-                                changed && valid,
-                                egui::Button::new(if i == 0 { "Apply AC" } else { "Apply DC" }),
-                            )
-                            .clicked()
-                        {
-                            self.queue(IpcRequest::SetProcessorPowerSettings {
-                                ac: i == 0,
-                                boost_mode: draft.boost_mode,
-                                min_state: draft.min_processor_state,
-                                max_state: draft.max_processor_state,
-                                max_freq_mhz: draft.max_freq_mhz,
-                                min_parked_cores_pct: draft.min_parked_cores_pct,
-                            });
-                        }
-                        if ui
-                            .add_enabled(changed, egui::Button::new("Reset"))
-                            .clicked()
-                        {
-                            draft = current.clone();
-                        }
-                    });
-                });
-                self.processor[i] = (draft != current).then_some(draft);
-            }
-        });
     }
 }
 

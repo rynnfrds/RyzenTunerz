@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod design;
 mod elevation;
 mod file_dialog;
 mod icon;

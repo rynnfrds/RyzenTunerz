@@ -291,6 +291,7 @@ impl Client {
                 None
             };
             let shutdown = || event.as_ref().is_some_and(ShutdownEvent::signaled);
+            let mut last_status = None;
             let closing = 'worker: loop {
                 if shutdown() {
                     break true;
@@ -298,7 +299,12 @@ impl Client {
                 match call(IpcRequest::GetStatus {
                     include_telemetry: true,
                 }) {
-                    Ok(status @ IpcResponse::Status(_)) => publish(Ok(status)),
+                    Ok(IpcResponse::Status(status)) => {
+                        if last_status.as_ref() != Some(&status) {
+                            last_status = Some(status.clone());
+                            publish(Ok(IpcResponse::Status(status)));
+                        }
+                    }
                     Ok(IpcResponse::Shutdown) => break true,
                     Ok(IpcResponse::Error { message, .. }) | Err(message) => {
                         if shutdown() {

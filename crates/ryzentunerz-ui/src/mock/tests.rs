@@ -382,3 +382,72 @@ fn backup_round_trip_preserves_local_consent_and_baseline() {
     ));
     assert_eq!(recipient.state.config, expected);
 }
+
+#[test]
+fn advanced_processor_readback_keeps_ac_and_dc_separate() {
+    let mut mock = MockUiBackend::default();
+    let previous_ac = mock.state.power.ac_epp_percent;
+    ok(
+        &mut mock,
+        SetAdvancedProcessorPower {
+            ac: false,
+            settings: AdvancedProcessorPowerRequest {
+                epp_percent: Some(45),
+                perf_dec_policy: Some(PerfScalingPolicy::Single),
+                ..Default::default()
+            },
+        },
+    );
+    assert_eq!(mock.state.power.ac_epp_percent, previous_ac);
+    assert_eq!(mock.state.power.dc_epp_percent, Some(45));
+    assert_eq!(
+        mock.state.power.dc_perf_dec_policy,
+        Some(PerfScalingPolicy::Single)
+    );
+}
+
+#[test]
+fn benchmark_and_autotune_simulate_completion() {
+    let mut mock = MockUiBackend::default();
+    ok(
+        &mut mock,
+        StartBenchmark {
+            config: BenchmarkConfig {
+                target_exe: "game.exe".into(),
+                duration_s: 10,
+                ..Default::default()
+            },
+        },
+    );
+    mock.started_at_ms = Some(now_ms() - 11_000);
+    mock.advance_capture();
+    assert_eq!(mock.state.benchmark.phase, BenchmarkPhase::Completed);
+    assert_eq!(
+        mock.state.benchmark_history[0].metadata.capture_backend,
+        BenchmarkCaptureBackend::Mock
+    );
+    ok(
+        &mut mock,
+        StartAutoTune {
+            config: AutoTuneConfig {
+                target_exe: "game.exe".into(),
+                step_duration_s: 10,
+                ..Default::default()
+            },
+        },
+    );
+    mock.started_at_ms = Some(now_ms() - 21_000);
+    mock.advance_capture();
+    assert_eq!(mock.state.autotune.phase, BenchmarkPhase::Completed);
+    assert_eq!(mock.state.autotune.best_candidate_index, Some(1));
+    let original = mock.tuning.clone();
+    ok(
+        &mut mock,
+        ApplyAutoTuneBest {
+            save_profile_name: None,
+        },
+    );
+    assert_ne!(mock.tuning, original);
+    ok(&mut mock, RollbackAutoTune);
+    assert_eq!(mock.tuning, original);
+}

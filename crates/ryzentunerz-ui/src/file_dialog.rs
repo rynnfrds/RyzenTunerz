@@ -9,6 +9,7 @@ pub enum Dialog {
     Export,
     ImportConfig,
     ExportConfig,
+    ExportBenchmark,
 }
 
 pub fn choose(kind: Dialog) -> Result<Option<PathBuf>, String> {
@@ -17,8 +18,12 @@ pub fn choose(kind: Dialog) -> Result<Option<PathBuf>, String> {
         Dialog::Library => ("Dynamic library", "dll"),
         Dialog::Import | Dialog::Export => ("TOML profile", "toml"),
         Dialog::ImportConfig | Dialog::ExportConfig => ("TOML backup", "toml"),
+        Dialog::ExportBenchmark => ("JSON benchmark", "json"),
     };
-    let save = matches!(kind, Dialog::Export | Dialog::ExportConfig);
+    let save = matches!(
+        kind,
+        Dialog::Export | Dialog::ExportConfig | Dialog::ExportBenchmark
+    );
     let filter: Vec<u16> = format!("{label} (*.{extension})\0*.{extension}\0\0")
         .encode_utf16()
         .collect();

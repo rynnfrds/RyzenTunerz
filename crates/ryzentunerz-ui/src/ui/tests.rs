@@ -3,6 +3,7 @@ use crate::mock::MockUiBackend;
 
 fn demo() -> Box<CoreStatusSnapshot> {
     let mut mock = MockUiBackend::default();
+    let _ = mock.handle(IpcRequest::SetTelemetrySubscription { active: true });
     let IpcResponse::Status(snapshot) = mock.handle(IpcRequest::GetStatus {
         include_telemetry: true,
     }) else {
@@ -52,7 +53,16 @@ fn all_pages_render_headlessly_in_both_themes_and_power_only() {
             selected: "balanced".into(),
             ..Default::default()
         };
-        for _ in 0..2 {
+        for state in 0..3 {
+            screen.history.clear();
+            if let Some(sample) = &snapshot.telemetry {
+                for seconds in (0..10).rev() {
+                    let mut sample = sample.clone();
+                    sample.timestamp_unix_ms =
+                        sample.timestamp_unix_ms.saturating_sub(seconds * 1000);
+                    monitoring::record(&mut screen.history, &sample);
+                }
+            }
             for (page, name) in PAGES {
                 screen.page = page;
                 for pass in 0..3 {
@@ -77,6 +87,12 @@ fn all_pages_render_headlessly_in_both_themes_and_power_only() {
             snapshot.is_mock = false;
             snapshot.backend.kind = BackendKind::PowerOnly;
             snapshot.capabilities = Capabilities::default();
+            snapshot.power.windows_capabilities = WindowsPowerCapabilities::default();
+            snapshot.adlx = AdlxStatus::default();
+            if state == 1 {
+                snapshot.backend.available = false;
+                snapshot.telemetry = None;
+            }
             snapshot.config.app_rules.push(AppRule {
                 name: "Test".into(),
                 exe_pattern: "sample.exe".into(),
@@ -120,8 +136,9 @@ fn tab_reaches_sidebar_and_enter_navigates() {
     let _ = frame(&ctx, &mut screen, &snapshot, None);
     let _ = frame(&ctx, &mut screen, &snapshot, Some(egui::Key::Tab));
     let _ = frame(&ctx, &mut screen, &snapshot, Some(egui::Key::Tab));
+    let _ = frame(&ctx, &mut screen, &snapshot, Some(egui::Key::Tab));
     let _ = frame(&ctx, &mut screen, &snapshot, Some(egui::Key::Enter));
-    assert!(screen.page == Page::Tuning);
+    assert!(screen.page == Page::Monitoring);
 }
 
 #[test]
@@ -319,10 +336,10 @@ fn readback_status_badge_stays_single_line() {
 }
 
 #[test]
-fn installs_system_bahnschrift_font_when_present() {
+fn installs_system_segoeui_font_when_present() {
     let ctx = egui::Context::default();
     let installed = install_fonts(&ctx);
-    if std::path::Path::new(r"C:\Windows\Fonts\bahnschrift.ttf").is_file() {
+    if std::path::Path::new(r"C:\Windows\Fonts\segoeui.ttf").is_file() {
         assert!(installed);
         let snapshot = demo();
         let mut screen = Workspace::default();

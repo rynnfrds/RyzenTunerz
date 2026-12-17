@@ -1,6 +1,115 @@
 use super::*;
 
-pub fn show(ui: &mut Ui, s: &CoreStatusSnapshot) {
+impl Workspace {
+    pub(super) fn overview(&mut self, ui: &mut Ui, s: &CoreStatusSnapshot) {
+        panel(ui, "Live readings", |ui| {
+            let t = s.telemetry.as_ref();
+            let metrics = [
+                (
+                    "CPU temp",
+                    "Tctl Temperature: Primary AMD CPU die control temperature used for thermal throttling (°C).",
+                    t.and_then(|v| v.tctl_temp_c),
+                    "°C",
+                ),
+                (
+                    "Total power",
+                    "Package Power (Socket / PPT Fast): Live electrical power drawn by CPU and integrated graphics (W). Uses Socket Power when exposed, falling back to PPT Fast/Slow.",
+                    t.and_then(|v| v.socket_power_w.or(v.fast_value_w).or(v.slow_value_w)),
+                    "W",
+                ),
+                (
+                    "GPU usage",
+                    "GPU utilization from the available graphics telemetry source.",
+                    t.and_then(|v| v.igpu_util_percent.or(v.dgpu_util_percent)),
+                    "%",
+                ),
+                (
+                    "Avg CPU speed",
+                    "Core Average Clock: Mean operating clock speed across CPU cores (MHz), from the PM table or Windows Processor Performance counters.",
+                    t.and_then(|v| v.core_avg_clk_mhz),
+                    "MHz",
+                ),
+                (
+                    "Peak CPU speed",
+                    "Core Peak Clock: Highest clock frequency currently reached across CPU cores (MHz), from the PM table or Windows Processor Performance counters.",
+                    t.and_then(|v| v.core_max_clk_mhz),
+                    "MHz",
+                ),
+                (
+                    "Graphics speed",
+                    "iGPU Clock: Current operating frequency of the integrated Radeon GPU (MHz).",
+                    t.and_then(|v| v.igpu_clk_mhz),
+                    "MHz",
+                ),
+                (
+                    "Graphics temp",
+                    "iGPU Temperature: Current thermal sensor reading for the integrated Radeon GPU (°C).",
+                    t.and_then(|v| v.igpu_temp_c),
+                    "°C",
+                ),
+                (
+                    "CPU usage",
+                    "CPU Utilization: System-wide processor busy percentage measured via Windows GetSystemTimes (%).",
+                    t.map(|v| v.cpu_util_percent),
+                    "%",
+                ),
+            ];
+            for row in metrics.chunks(4) {
+                ui.columns(4, |cols| {
+                    for (col, (name, help, value, unit)) in cols.iter_mut().zip(row) {
+                        metric_tile(col, name, help, *value, unit);
+                    }
+                });
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("Quick profile actions");
+            self.quick_profile(ui, s);
+            if ui
+                .add_enabled(!s.active_profile_id.is_empty(), egui::Button::new("Apply"))
+                .clicked()
+            {
+                self.queue(IpcRequest::ApplyProfile {
+                    profile_id: s.active_profile_id.clone(),
+                });
+            }
+            if ui
+                .add_enabled(
+                    s.config.oem_snapshot.is_some(),
+                    egui::Button::new("Restore OEM Settings"),
+                )
+                .clicked()
+            {
+                self.confirmation = Some((
+                    "Restore OEM settings",
+                    "Replace the current limits with the saved OEM baseline?",
+                    IpcRequest::RestoreOemSettings,
+                ));
+            }
+            if ui.link("Hardware Info").clicked() {
+                self.page = Page::Hardware;
+            }
+        });
+        identity(ui, s);
+        panel(ui, "Adaptive performance", |ui| {
+            ui.label(format!(
+                "{:?} / {:?}",
+                s.config.adaptive.strategy, s.adaptive_state.workload
+            ));
+            if let Some(finding) = &s.diagnostics.primary {
+                ui.strong(&finding.summary);
+            } else {
+                ui.weak("No primary bottleneck reported.");
+            }
+        });
+        if !self.history.is_empty() {
+            super::monitoring::trends(ui, &self.history, 60, 2);
+        }
+        readback(ui, s);
+    }
+}
+
+fn identity(ui: &mut Ui, s: &CoreStatusSnapshot) {
     let h = &s.hardware;
     let p = &s.power;
     ui.columns(2, |cols| {
@@ -105,68 +214,6 @@ pub fn show(ui: &mut Ui, s: &CoreStatusSnapshot) {
             ui.colored_label(c.warning, warning);
         }
     });
-    panel(ui, "Live readings", |ui| {
-        let t = s.telemetry.as_ref();
-        let metrics = [
-            (
-                "CPU temp",
-                "Tctl Temperature: Primary AMD CPU die control temperature used for thermal throttling (°C).",
-                t.and_then(|v| v.tctl_temp_c),
-                "°C",
-            ),
-            (
-                "Total power",
-                "Package Power (Socket / PPT Fast): Live electrical power drawn by CPU and integrated graphics (W). Uses Socket Power when exposed, falling back to PPT Fast/Slow.",
-                t.and_then(|v| v.socket_power_w.or(v.fast_value_w).or(v.slow_value_w)),
-                "W",
-            ),
-            (
-                "Sustained draw",
-                "STAPM Value: Current Skin Temperature Aware Power Management rolling average wattage (W).",
-                t.and_then(|v| v.stapm_value_w),
-                "W",
-            ),
-            (
-                "Avg CPU speed",
-                "Core Average Clock: Mean operating clock speed across CPU cores (MHz), from the PM table or Windows Processor Performance counters.",
-                t.and_then(|v| v.core_avg_clk_mhz),
-                "MHz",
-            ),
-            (
-                "Peak CPU speed",
-                "Core Peak Clock: Highest clock frequency currently reached across CPU cores (MHz), from the PM table or Windows Processor Performance counters.",
-                t.and_then(|v| v.core_max_clk_mhz),
-                "MHz",
-            ),
-            (
-                "Graphics speed",
-                "iGPU Clock: Current operating frequency of the integrated Radeon GPU (MHz).",
-                t.and_then(|v| v.igpu_clk_mhz),
-                "MHz",
-            ),
-            (
-                "Graphics temp",
-                "iGPU Temperature: Current thermal sensor reading for the integrated Radeon GPU (°C).",
-                t.and_then(|v| v.igpu_temp_c),
-                "°C",
-            ),
-            (
-                "CPU usage",
-                "CPU Utilization: System-wide processor busy percentage measured via Windows GetSystemTimes (%).",
-                t.map(|v| v.cpu_util_percent),
-                "%",
-            ),
-        ];
-        for row in metrics.chunks(4) {
-            ui.columns(4, |cols| {
-                for (col, (name, help, value, unit)) in cols.iter_mut().zip(row) {
-                    weak_with_tip(col, name, help);
-                    col.monospace(numeric(value.map(f64::from), unit));
-                }
-            });
-        }
-    });
-    readback(ui, s);
 }
 
 pub fn readback(ui: &mut Ui, s: &CoreStatusSnapshot) {

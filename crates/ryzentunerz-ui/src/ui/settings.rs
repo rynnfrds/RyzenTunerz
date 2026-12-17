@@ -9,7 +9,7 @@ fn update(c: &RyzenTunerzConfig) -> IpcRequest {
         reapply_on_resume: c.reapply_on_resume,
         ryzenadj_dll_path: c.ryzenadj_dll_path.clone(),
         ryzenadj_cli_path: c.ryzenadj_cli_path.clone(),
-        presentmon_path: c.presentmon_path.clone(),
+        presentmon_path: Some(c.presentmon_path.clone().unwrap_or_default()),
     }
 }
 
@@ -107,6 +107,7 @@ impl Workspace {
             let current = [
                 config.ryzenadj_dll_path.clone().unwrap_or_default(),
                 config.ryzenadj_cli_path.clone().unwrap_or_default(),
+                config.presentmon_path.clone().unwrap_or_default(),
             ];
             let mut paths = self.paths.take().unwrap_or_else(|| current.clone());
             egui::Grid::new("binary paths").show(ui, |ui| {
@@ -121,6 +122,12 @@ impl Workspace {
                         "Fallback tool",
                         "ryzenadj.exe (CLI Backend Fallback): Command-line fallback executable used when native DLL initialization is unavailable.",
                         "ryzenadj.exe (Auto-detect)",
+                        Dialog::Executable,
+                    ),
+                    (
+                        "Frame capture",
+                        "PresentMon executable for benchmark capture.",
+                        "PresentMon.exe (Auto-detect)",
                         Dialog::Executable,
                     ),
                 ]
@@ -147,6 +154,7 @@ impl Workspace {
             {
                 config.ryzenadj_dll_path = path_value(&paths[0]);
                 config.ryzenadj_cli_path = path_value(&paths[1]);
+                config.presentmon_path = path_value(&paths[2]);
                 self.queue(update(&config));
             }
             self.paths = (paths != current).then_some(paths);

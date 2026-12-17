@@ -120,6 +120,7 @@ impl Workspace {
             }
         });
         let Some(mut rule) = self.rule.take() else {
+            self.background_efficiency(ui, s);
             return;
         };
         let mut cancel = false;
@@ -250,10 +251,33 @@ impl Workspace {
                 ui.checkbox(
                     &mut rule.boost.high_precision_timer,
                     "High-precision timer (1 ms)",
-                );
+                ).on_hover_text("On Windows 11, the process requesting a timer resolution receives it. Visibility and occlusion can affect the result; this rule does not guarantee a 1 ms timer for the target game.");
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Process QoS");
+                    segmented_control(ui, &mut rule.boost.qos_mode, &[
+                        (ProcessQosMode::Unchanged, "Unchanged"),
+                        (ProcessQosMode::HighQos, "High QoS"),
+                        (ProcessQosMode::EcoQos, "Eco QoS"),
+                    ]);
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("CPU affinity");
+                    segmented_control(ui, &mut rule.boost.affinity_policy, &[
+                        (CpuAffinityPolicy::Unchanged, "Unchanged"),
+                        (CpuAffinityPolicy::PreferPhysicalCores, "Prefer physical cores"),
+                        (CpuAffinityPolicy::CustomMask, "Custom mask"),
+                    ]);
+                });
+                if rule.boost.affinity_policy == CpuAffinityPolicy::CustomMask {
+                    let mask = rule.boost.custom_affinity_mask.get_or_insert(1);
+                    ui.add(egui::DragValue::new(mask).hexadecimal(1, false, true).prefix("0x"));
+                }
+                ui.checkbox(&mut rule.boost.use_cpu_sets, "Use CPU sets");
             });
             let valid = !rule.name.trim().is_empty()
                 && !rule.exe_pattern.trim().is_empty()
+                && (rule.boost.affinity_policy != CpuAffinityPolicy::CustomMask
+                    || rule.boost.custom_affinity_mask.is_some_and(|v| v != 0))
                 && s.config.profiles.iter().any(|p| p.id == rule.profile_id);
             ui.horizontal(|ui| {
                 if ui
@@ -268,6 +292,72 @@ impl Workspace {
         if !cancel {
             self.rule = Some(rule);
         }
+        self.background_efficiency(ui, s);
+    }
+
+    fn background_efficiency(&mut self, ui: &mut Ui, s: &CoreStatusSnapshot) {
+        panel(ui, "Background Process Efficiency Mode", |ui| {
+            ui.weak("Add executable names for apps you want to run in efficiency mode. Windows system processes are protected.");
+            let current = &s.config.background_efficiency;
+            let (mut config, mut target) = self
+                .background
+                .take()
+                .unwrap_or_else(|| (current.clone(), String::new()));
+            ui.checkbox(&mut config.enabled, "Enable efficiency mode");
+            ui.checkbox(
+                &mut config.apply_below_normal_priority,
+                "Use below-normal priority",
+            );
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut target)
+                        .desired_width(156.0)
+                        .hint_text("app.exe"),
+                );
+                let name = target.trim();
+                let valid = name.to_ascii_lowercase().ends_with(".exe")
+                    && !name.contains(['/', '\\', ':', '*', '?'])
+                    && !config
+                        .target_exes
+                        .iter()
+                        .any(|e| e.eq_ignore_ascii_case(name));
+                if ui
+                    .add_enabled(valid, egui::Button::new("Add executable"))
+                    .clicked()
+                {
+                    config.target_exes.push(name.to_owned());
+                    target.clear();
+                }
+            });
+            let mut remove = None;
+            for (index, exe) in config.target_exes.iter().enumerate() {
+                ui.push_id(index, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.monospace(exe);
+                        if ui.small_button("Remove").clicked() {
+                            remove = Some(index);
+                        }
+                    })
+                });
+            }
+            if let Some(index) = remove {
+                config.target_exes.remove(index);
+            }
+            if ui
+                .add_enabled(
+                    config != *current,
+                    egui::Button::new("Save efficiency settings"),
+                )
+                .clicked()
+            {
+                self.queue(IpcRequest::SetBackgroundEfficiencyConfig {
+                    config: config.clone(),
+                });
+            }
+            if config != *current || !target.is_empty() {
+                self.background = Some((config, target));
+            }
+        });
     }
 
     pub(super) fn pick_running_app(&mut self, ui: &Ui) {
