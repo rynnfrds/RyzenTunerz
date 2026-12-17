@@ -22,6 +22,15 @@ use egui::{self, RichText, Ui};
 use ryzentunerz_common::*;
 use std::collections::VecDeque;
 
+fn progress_label(phase: BenchmarkPhase, message: &str) -> String {
+    let message = message.trim();
+    if message.is_empty() {
+        format!("{phase:?}")
+    } else {
+        format!("{phase:?} / {message}")
+    }
+}
+
 pub fn run() -> eframe::Result<()> {
     let mut mode = Connect::Live;
     let mut endpoint = PIPE_NAME.to_owned();
@@ -275,26 +284,34 @@ impl Workspace {
                 if !self.collapsed {
                     ui.label(RichText::new("RyzenTunerz").strong().size(18.0));
                 }
-                for (index, (page, name)) in PAGES.into_iter().enumerate() {
-                    let group = match index {
-                        0 => Some("Workspace"),
-                        2 => Some("Performance"),
-                        7 => Some("Analysis"),
-                        10 => Some("System"),
-                        _ => None,
-                    };
-                    if let Some(group) = group {
-                        ui.add_space(4.0);
-                        if !self.collapsed {
-                            ui.weak(group);
+                let footer_height = if self.collapsed { 0.0 } else { 56.0 };
+                egui::ScrollArea::vertical()
+                    .id_salt("sidebar_nav")
+                    .auto_shrink([false, false])
+                    .max_height((ui.available_height() - footer_height).max(0.0))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 5.0;
+                        for (index, (page, name)) in PAGES.into_iter().enumerate() {
+                            let group = match index {
+                                0 => Some("Workspace"),
+                                2 => Some("Performance"),
+                                7 => Some("Analysis"),
+                                10 => Some("System"),
+                                _ => None,
+                            };
+                            if let Some(group) = group {
+                                ui.add_space(2.0);
+                                if !self.collapsed {
+                                    ui.weak(group);
+                                }
+                            }
+                            if icons::navigation(ui, index, name, self.collapsed, self.page == page)
+                                .clicked()
+                            {
+                                self.page = page;
+                            }
                         }
-                    }
-                    if icons::navigation(ui, index, name, self.collapsed, self.page == page)
-                        .clicked()
-                    {
-                        self.page = page;
-                    }
-                }
+                    });
                 if self.collapsed {
                     return;
                 }

@@ -68,11 +68,7 @@ impl Workspace {
                 ),
             ];
             for row in metrics.chunks(4) {
-                ui.columns(4, |cols| {
-                    for (col, (name, help, value, unit)) in cols.iter_mut().zip(row) {
-                        metric_tile(col, name, help, *value, unit);
-                    }
-                });
+                metric_tile_row(ui, 4, row.iter().copied());
             }
         });
         ui.horizontal_wrapped(|ui| {
@@ -125,8 +121,9 @@ impl Workspace {
 fn identity(ui: &mut Ui, s: &CoreStatusSnapshot) {
     let h = &s.hardware;
     let p = &s.power;
-    ui.columns(2, |cols| {
-        panel(&mut cols[0], "Hardware", |ui| {
+    panel_pair(
+        ui,
+        ("Hardware", |ui: &mut Ui| {
             if h.brand_name.is_empty() || h.brand_name == "Unknown Processor" {
                 ui.weak("CPU unavailable");
             } else {
@@ -152,8 +149,8 @@ fn identity(ui: &mut Ui, s: &CoreStatusSnapshot) {
                 };
                 ui.weak(kind);
             }
-        });
-        panel(&mut cols[1], "Profiles & power", |ui| {
+        }),
+        ("Profiles & power", |ui: &mut Ui| {
             egui::Grid::new("overview power")
                 .spacing([16.0, 8.0])
                 .show(ui, |ui| {
@@ -190,8 +187,8 @@ fn identity(ui: &mut Ui, s: &CoreStatusSnapshot) {
                         p.active_power_mode.display_name(),
                     );
                 });
-        });
-    });
+        }),
+    );
     panel(ui, "Tuning engine & status", |ui| {
         let c = colors(ui);
         ui.horizontal_wrapped(|ui| {

@@ -41,6 +41,69 @@ fn frame(
     frame
 }
 
+fn assert_card_rows_on_first_frame(page: Page, rows: &[(&str, &str)]) {
+    let snapshot = demo();
+    for (width, height) in [(1160.0, 800.0), (920.0, 600.0)] {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx);
+        apply_theme(&ctx, ThemeMode::Dark);
+        // Read the initial pass even if another widget requests a layout retry.
+        ctx.options_mut(|options| options.max_passes = std::num::NonZeroUsize::MIN);
+        let mut screen = Workspace {
+            page,
+            ..Default::default()
+        };
+        let pair_id = egui::Id::unique("test card pair rects");
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, height),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                ui.add_enabled_ui(true, |ui| screen.content(ui, &snapshot));
+            },
+        );
+        output.textures_delta.clear();
+        let rects = ctx
+            .data(|data| data.get_temp::<Vec<(egui::Rect, egui::Rect)>>(pair_id))
+            .unwrap();
+        assert_eq!(
+            rects.len(),
+            rows.len(),
+            "{} at {width}x{height}",
+            PAGES[page as usize].1
+        );
+        for (&(left, right), (a, b)) in rows.iter().zip(rects) {
+            assert!(
+                a.right() <= b.left()
+                    && (a.top() - b.top()).abs() <= 1.0
+                    && (a.bottom() - b.bottom()).abs() <= 1.0
+                    && (a.height() - b.height()).abs() <= 1.0,
+                "{left} {a:?} and {right} {b:?} at {width}x{height}"
+            );
+        }
+    }
+}
+
+#[test]
+fn overview_card_row_aligns_on_first_frame() {
+    assert_card_rows_on_first_frame(Page::Overview, &[("Hardware", "Profiles & power")]);
+}
+
+#[test]
+fn adaptive_card_rows_align_on_first_frame() {
+    assert_card_rows_on_first_frame(
+        Page::Adaptive,
+        &[
+            ("Temperature & CPU load", "Check speed & cooldown"),
+            ("Power range", "Dedicated GPU sharing"),
+        ],
+    );
+}
+
 #[test]
 fn all_pages_render_headlessly_in_both_themes_and_power_only() {
     let ctx = egui::Context::default();
@@ -103,6 +166,86 @@ fn all_pages_render_headlessly_in_both_themes_and_power_only() {
         }
     }
     assert!(overflows.is_empty(), "{overflows:?}");
+}
+
+#[test]
+fn sidebar_settings_stays_visible_above_the_footer() {
+    let ctx = egui::Context::default();
+    install_fonts(&ctx);
+    apply_theme(&ctx, ThemeMode::Dark);
+    let snapshot = demo();
+    let mut screen = Workspace::default();
+    let _ = frame(&ctx, &mut screen, &snapshot, None);
+    let output = frame(&ctx, &mut screen, &snapshot, None);
+    let text_bounds = |label: &str| {
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    let bounds = egui::Rect::from_min_size(text.pos, text.galley.size());
+                    assert!(shape.clip_rect.contains_rect(bounds), "{label} is clipped");
+                    Some(bounds)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("Missing sidebar label: {label}"))
+    };
+    let settings = text_bounds("Settings");
+    assert!(settings.bottom() < text_bounds("Mock Hardware Backend").top());
+    assert!(settings.bottom() < text_bounds(&format!("Core  {}", snapshot.version)).top());
+}
+
+#[test]
+fn settings_path_inputs_are_wide_enough_at_minimum_viewport() {
+    let ctx = egui::Context::default();
+    install_fonts(&ctx);
+    apply_theme(&ctx, ThemeMode::Dark);
+    let mut snapshot = demo();
+    snapshot.config.ryzenadj_dll_path = None;
+    snapshot.config.ryzenadj_cli_path = None;
+    snapshot.config.presentmon_path = None;
+    let mut screen = Workspace {
+        page: Page::Settings,
+        ..Default::default()
+    };
+    let _ = frame(&ctx, &mut screen, &snapshot, None);
+    let output = frame(&ctx, &mut screen, &snapshot, None);
+    for hint in [
+        "libryzenadj.dll (Auto-detect)",
+        "ryzenadj.exe (Auto-detect)",
+        "PresentMon.exe (Auto-detect)",
+    ] {
+        let clip = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == hint => Some(shape.clip_rect),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("Missing path hint: {hint}"));
+        // egui clips the hint to the text input's inner width.
+        assert!(clip.width() >= 200.0, "{hint}: {} px", clip.width());
+    }
+}
+
+#[test]
+fn primary_button_colors_meet_wcag_aa_in_both_themes() {
+    let luminance = |color: egui::Color32| {
+        let [r, g, b, _] = egui::Rgba::from(color).to_array();
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    };
+    let ctx = egui::Context::default();
+    for theme in [ThemeMode::Dark, ThemeMode::Light] {
+        apply_theme(&ctx, theme);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let c = colors(ui);
+            let (accent, canvas) = (luminance(c.accent), luminance(c.canvas));
+            let ratio = (accent.max(canvas) + 0.05) / (accent.min(canvas) + 0.05);
+            assert!(ratio >= 4.5, "{theme:?} primary contrast: {ratio:.2}:1");
+        });
+        output.textures_delta.clear();
+    }
 }
 
 #[test]

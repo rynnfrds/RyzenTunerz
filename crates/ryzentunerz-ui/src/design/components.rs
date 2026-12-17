@@ -1,46 +1,107 @@
-use super::theme::colors;
+use super::{theme::colors, tokens::Palette};
 use egui::{Color32 as Color, *};
 
-pub fn compact_card(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) {
-    let c = colors(ui);
+fn card_frame(c: Palette) -> Frame {
     Frame::new()
         .fill(c.paper)
         .stroke((1.0, c.line))
         .corner_radius(4)
         .inner_margin(12)
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.label(RichText::new(title).strong().size(16.0));
-            ui.add_space(4.0);
-            body(ui);
+}
+
+fn card_content(ui: &mut Ui, title: &str, help: Option<&str>, body: impl FnOnce(&mut Ui)) {
+    ui.set_min_width(ui.available_width());
+    let title = RichText::new(title).strong().size(16.0);
+    if let Some(help) = help {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(title);
+            info_tip(ui, help);
         });
+    } else {
+        ui.label(title);
+    }
+    ui.add_space(4.0);
+    body(ui);
+}
+
+pub fn compact_card(ui: &mut Ui, title: &str, body: impl FnOnce(&mut Ui)) {
+    card_frame(colors(ui)).show(ui, |ui| card_content(ui, title, None, body));
 }
 
 pub use compact_card as panel;
 
 pub fn panel_with_tip(ui: &mut Ui, title: &str, help: &str, body: impl FnOnce(&mut Ui)) {
-    let c = colors(ui);
-    Frame::new()
-        .fill(c.paper)
-        .stroke((1.0, c.line))
-        .corner_radius(4)
-        .inner_margin(12)
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                ui.label(RichText::new(title).strong().size(16.0));
-                info_tip(ui, help);
-            });
-            ui.add_space(4.0);
-            body(ui);
+    card_frame(colors(ui)).show(ui, |ui| card_content(ui, title, Some(help), body));
+}
+
+fn card_pair(ui: &mut Ui, left: impl FnOnce(&mut Ui), right: impl FnOnce(&mut Ui)) {
+    let frame = card_frame(colors(ui));
+    ui.columns(2, |cols| {
+        let (left_col, right_col) = cols.split_at_mut(1);
+        let left_col = &mut left_col[0];
+        let right_col = &mut right_col[0];
+        let mut left_frame = frame.begin(left_col);
+        let mut right_frame = frame.begin(right_col);
+
+        left(&mut left_frame.content_ui);
+        right(&mut right_frame.content_ui);
+        let max_h = left_frame
+            .content_ui
+            .min_rect()
+            .height()
+            .max(right_frame.content_ui.min_rect().height());
+        // set_min_height measures from the current cursor after content has been laid out.
+        for content in [&mut left_frame.content_ui, &mut right_frame.content_ui] {
+            content.expand_to_include_y(content.min_rect().top() + max_h);
+        }
+
+        let _rects = (
+            left_frame.end(left_col).rect,
+            right_frame.end(right_col).rect,
+        );
+        #[cfg(test)]
+        left_col.ctx().data_mut(|data| {
+            data.get_temp_mut_or_default::<Vec<(Rect, Rect)>>(Id::unique("test card pair rects"))
+                .push(_rects);
         });
+    });
+}
+
+pub fn panel_pair(
+    ui: &mut Ui,
+    (left_title, left_body): (&str, impl FnOnce(&mut Ui)),
+    (right_title, right_body): (&str, impl FnOnce(&mut Ui)),
+) {
+    card_pair(
+        ui,
+        |ui| card_content(ui, left_title, None, left_body),
+        |ui| card_content(ui, right_title, None, right_body),
+    );
+}
+
+pub fn panel_with_tip_pair(
+    ui: &mut Ui,
+    (left_title, left_help, left_body): (&str, &str, impl FnOnce(&mut Ui)),
+    (right_title, right_help, right_body): (&str, &str, impl FnOnce(&mut Ui)),
+) {
+    card_pair(
+        ui,
+        |ui| card_content(ui, left_title, Some(left_help), left_body),
+        |ui| card_content(ui, right_title, Some(right_help), right_body),
+    );
 }
 
 pub fn primary(ui: &mut Ui, label: &str) -> bool {
     let c = colors(ui);
-    ui.add(Button::new(RichText::new(label).strong().color(c.canvas)).fill(c.ink))
-        .clicked()
+    let button = if ui.is_enabled() {
+        Button::new(RichText::new(label).strong().color(c.canvas)).fill(c.accent)
+    } else {
+        Button::new(RichText::new(label).strong().color(c.muted))
+            .fill(c.control)
+            .stroke((1.0, c.line))
+    };
+    ui.add(button).clicked()
 }
 
 pub fn status_pill(ui: &mut Ui, label: &str, color: Color) {
@@ -155,7 +216,26 @@ pub fn segmented_control<T: Copy + PartialEq>(ui: &mut Ui, value: &mut T, option
     });
 }
 
-pub fn metric_tile(ui: &mut Ui, name: &str, help: &str, value: Option<f32>, unit: &str) {
+pub fn metric_tile_row<'a>(
+    ui: &mut Ui,
+    columns: usize,
+    tiles: impl IntoIterator<Item = (&'a str, &'a str, Option<f32>, &'a str)>,
+) {
+    ui.columns(columns, |cols| {
+        for (col, (name, help, value, unit)) in cols.iter_mut().zip(tiles) {
+            metric_tile(col, name, help, value, unit);
+        }
+        let max_h = cols
+            .iter()
+            .map(|col| col.min_rect().height())
+            .fold(0.0, f32::max);
+        for col in cols {
+            col.expand_to_include_y(col.min_rect().top() + max_h);
+        }
+    });
+}
+
+fn metric_tile(ui: &mut Ui, name: &str, help: &str, value: Option<f32>, unit: &str) {
     ui.weak(name).on_hover_text(help);
     let label = numeric(value.map(f64::from), unit);
     if value.is_some() {

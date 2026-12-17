@@ -85,7 +85,7 @@ impl Workspace {
         self.benchmark = Some(draft);
         panel(ui, "Capture progress", |ui| {
             let state = &s.benchmark;
-            ui.label(format!("{:?} / {}", state.phase, state.status_message));
+            ui.label(progress_label(state.phase, &state.status_message));
             if let Some(config) = &state.config {
                 let fraction = state.elapsed_s / config.duration_s.max(1) as f32;
                 ui.add(egui::ProgressBar::new(fraction.clamp(0.0, 1.0)).show_percentage());

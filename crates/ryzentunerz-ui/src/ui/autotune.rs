@@ -88,7 +88,7 @@ impl Workspace {
         });
         self.autotune = Some(config);
         panel(ui, "Step progress", |ui| {
-            ui.label(format!("{:?} / {}", state.phase, state.status_message));
+            ui.label(progress_label(state.phase, &state.status_message));
             if state.total_steps > 0 {
                 ui.add(
                     egui::ProgressBar::new(state.current_step as f32 / state.total_steps as f32)

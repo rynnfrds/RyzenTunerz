@@ -117,8 +117,9 @@ impl Workspace {
                 egui::Checkbox::new(&mut a.allow_boost_adaptation, "Allow boost adaptation"),
             );
         });
-        ui.columns(2, |cols| {
-            panel(&mut cols[0], "Temperature & CPU load", |ui| {
+        panel_pair(
+            ui,
+            ("Temperature & CPU load", |ui: &mut Ui| {
                 egui::Grid::new("hysteresis").show(ui, |ui| {
                     input(
                         ui,
@@ -153,8 +154,8 @@ impl Workspace {
                         " %",
                     );
                 });
-            });
-            panel(&mut cols[1], "Check speed & cooldown", |ui| {
+            }),
+            ("Check speed & cooldown", |ui: &mut Ui| {
                 egui::Grid::new("timings").show(ui, |ui| {
                     input(
                         ui,
@@ -188,10 +189,11 @@ impl Workspace {
                     "Battery Eco Bias: Caps adaptive STAPM to the midpoint between Minimum and Maximum power while unplugged.",
                     true,
                 );
-            });
-        });
-        ui.columns(2, |cols| {
-            panel(&mut cols[0], "Power range", |ui| {
+            }),
+        );
+        panel_pair(
+            ui,
+            ("Power range", |ui: &mut Ui| {
                 egui::Grid::new("step").show(ui, |ui| {
                     input(
                         ui,
@@ -218,8 +220,8 @@ impl Workspace {
                         " mW",
                     );
                 });
-            });
-            panel(&mut cols[1], "Dedicated GPU sharing", |ui| {
+            }),
+            ("Dedicated GPU sharing", |ui: &mut Ui| {
                 checkbox_with_tip(
                     ui,
                     &mut a.dgpu_headroom_enabled,
@@ -258,8 +260,8 @@ impl Workspace {
                         ui.weak("Dedicated GPU temp sensor unavailable; load trigger active if dGPU present.");
                     }
                 });
-            });
-        });
+            }),
+        );
         let issue = if a.enabled && a.max_stapm_mw > cap {
             Some("Reduce Maximum power to the supported hardware limit.")
         } else {

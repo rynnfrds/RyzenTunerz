@@ -76,11 +76,12 @@ impl Workspace {
                 ),
             ];
             for row in metrics.chunks(3) {
-                ui.columns(3, |cols| {
-                    for (col, &(name, value, unit)) in cols.iter_mut().zip(row) {
-                        metric_tile(col, name, name, value, unit);
-                    }
-                });
+                metric_tile_row(
+                    ui,
+                    3,
+                    row.iter()
+                        .map(|&(name, value, unit)| (name, name, value, unit)),
+                );
             }
         });
         panel(ui, "Radeon 3D settings", |ui| {

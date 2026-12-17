@@ -491,7 +491,7 @@ impl Workspace {
                             SliderControl {
                                 label: "Tctl",
                                 help: "CPU thermal ceiling.",
-                                unit: "?C",
+                                unit: "°C",
                                 actual: None,
                                 baseline: oem.and_then(|t| t.tctl_temp_c).map(f64::from),
                                 slot: &mut t.tctl_temp_c,

@@ -59,7 +59,13 @@ pub fn show(ui: &mut Ui, s: &CoreStatusSnapshot) {
             ui.weak("Module inventory unavailable");
         }
         for module in &s.memory.modules {
-            ui.strong(format!("{} / {}", module.slot, module.bank_label));
+            ui.strong(
+                [module.slot.trim(), module.bank_label.trim()]
+                    .into_iter()
+                    .filter(|label| !label.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" / "),
+            );
             ui.label(format!(
                 "{} {} / {}",
                 module.manufacturer, module.part_number, module.technology

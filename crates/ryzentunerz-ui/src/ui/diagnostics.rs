@@ -33,11 +33,14 @@ impl Workspace {
                     numeric(m.uma_reserved_mb.map(|v| v as f64), "MB")
                 ));
             }
-            ui.label(format!(
-                "{} / {}",
-                m.technology,
-                numeric(m.configured_speed_mts.map(f64::from), "MT/s")
-            ));
+            let speed = numeric(m.configured_speed_mts.map(f64::from), "MT/s");
+            ui.label(
+                [m.technology.trim(), speed.as_str()]
+                    .into_iter()
+                    .filter(|value| !value.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" / "),
+            );
             ui.label(&m.topology_note);
             ui.label(format!(
                 "Theoretical peak / {}",

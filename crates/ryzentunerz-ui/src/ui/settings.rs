@@ -110,6 +110,7 @@ impl Workspace {
                 config.presentmon_path.clone().unwrap_or_default(),
             ];
             let mut paths = self.paths.take().unwrap_or_else(|| current.clone());
+            let path_width = (ui.available_width() - 250.0).clamp(220.0, 420.0);
             egui::Grid::new("binary paths").show(ui, |ui| {
                 for (i, (label, help, hint, kind)) in [
                     (
@@ -137,7 +138,8 @@ impl Workspace {
                     label_with_tip(ui, label, help);
                     ui.add(
                         egui::TextEdit::singleline(&mut paths[i])
-                            .desired_width(380.0)
+                            .desired_width(path_width)
+                            .min_size(egui::vec2(path_width, 0.0))
                             .hint_text(hint),
                     );
                     if ui.button("Browse...").clicked()

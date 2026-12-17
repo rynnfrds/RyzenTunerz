@@ -38,7 +38,7 @@ const METRICS: [(&str, &str, &str, Reading); 12] = [
     ("GPU usage", "GPU utilization", "%", |t| {
         t.igpu_util_percent.or(t.dgpu_util_percent)
     }),
-    ("GPU temperature", "GPU temperature sensor", "C", |t| {
+    ("GPU temperature", "GPU temperature sensor", "°C", |t| {
         t.igpu_temp_c.or(t.dgpu_temp_c)
     }),
     (
@@ -72,18 +72,26 @@ pub(super) fn trends(
 ) {
     let end = history.back().map_or(0, |t| t.timestamp_unix_ms);
     let start = end.saturating_sub(u64::from(seconds) * 1000);
+    let chart = |ui: &mut Ui, unit, read: Reading| {
+        let points = history
+            .iter()
+            .filter(|t| t.timestamp_unix_ms >= start)
+            .map(|t| (t.timestamp_unix_ms, read(t)));
+        charts::line_chart(ui, points, (start, end), unit, 68.0, true, None);
+    };
     for row in METRICS[..count].chunks(2) {
-        ui.columns(2, |cols| {
-            for (col, &(name, help, unit, read)) in cols.iter_mut().zip(row) {
-                panel_with_tip(col, name, help, |ui| {
-                    let points = history
-                        .iter()
-                        .filter(|t| t.timestamp_unix_ms >= start)
-                        .map(|t| (t.timestamp_unix_ms, read(t)));
-                    charts::line_chart(ui, points, (start, end), unit, 68.0, true, None);
-                });
-            }
-        });
+        if let [a, b] = row {
+            panel_with_tip_pair(
+                ui,
+                (a.0, a.1, |ui: &mut Ui| chart(ui, a.2, a.3)),
+                (b.0, b.1, |ui: &mut Ui| chart(ui, b.2, b.3)),
+            );
+        } else {
+            let (name, help, unit, read) = row[0];
+            ui.columns(2, |cols| {
+                panel_with_tip(&mut cols[0], name, help, |ui| chart(ui, unit, read));
+            });
+        }
     }
 }
 
