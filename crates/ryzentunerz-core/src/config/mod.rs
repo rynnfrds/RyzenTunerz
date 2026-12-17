@@ -106,6 +106,10 @@ pub fn load_config(path: &Path) -> ConfigLoadResult {
 
 pub fn save_config_atomic(path: &Path, config: &RyzenTunerzConfig) -> Result<(), ConfigError> {
     let data = encode_config(config)?;
+    Ok(write_atomic(path, data.as_bytes())?)
+}
+
+pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -113,7 +117,7 @@ pub fn save_config_atomic(path: &Path, config: &RyzenTunerzConfig) -> Result<(),
     // Never truncate another writer's staging file, or follow a stale symlink.
     let mut file = fs::File::create_new(&tmp)?;
     let save = (|| {
-        file.write_all(data.as_bytes())?;
+        file.write_all(data)?;
         file.flush()?;
         file.sync_all()?;
         drop(file);
@@ -122,7 +126,7 @@ pub fn save_config_atomic(path: &Path, config: &RyzenTunerzConfig) -> Result<(),
     if save.is_err() {
         let _ = fs::remove_file(&tmp);
     }
-    Ok(save?)
+    save
 }
 
 pub(crate) fn encode_config(config: &RyzenTunerzConfig) -> Result<String, toml::ser::Error> {

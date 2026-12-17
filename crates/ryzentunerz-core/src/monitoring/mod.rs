@@ -1,5 +1,5 @@
 use crate::backend::HardwareBackend;
-use ryzentunerz_common::{BackendKind, TelemetrySnapshot, TelemetrySource};
+use ryzentunerz_common::{AdlxGpuState, BackendKind, TelemetrySnapshot, TelemetrySource};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(windows)]
@@ -78,8 +78,53 @@ impl TelemetryCollector {
         Self::default()
     }
 
+    fn enrich_adlx(snapshot: &mut TelemetrySnapshot, gpu: &AdlxGpuState) {
+        use ryzentunerz_common::GpuTelemetrySource::{Adlx, AdlxAndPmTable, PmTable};
+        let used_pm = snapshot.gpu_telemetry_source == PmTable;
+        let mut used_adlx = false;
+        let mut enrich = |field: &mut Option<f32>, value: Option<f32>| {
+            if field.is_none() && value.is_some() {
+                *field = value;
+                used_adlx = true;
+            }
+        };
+        if gpu.is_apu {
+            // Missing PM-table fields can be reported as zero by some firmware.
+            if snapshot.igpu_clk_mhz == Some(0.) && gpu.clock_mhz.is_some() {
+                snapshot.igpu_clk_mhz = None;
+            }
+            if snapshot.igpu_temp_c == Some(0.) && gpu.temp_c.is_some() {
+                snapshot.igpu_temp_c = None;
+            }
+            let kept_pm =
+                used_pm && (snapshot.igpu_clk_mhz.is_some() || snapshot.igpu_temp_c.is_some());
+            enrich(&mut snapshot.igpu_clk_mhz, gpu.clock_mhz);
+            enrich(&mut snapshot.igpu_temp_c, gpu.temp_c);
+            enrich(&mut snapshot.igpu_util_percent, gpu.usage_percent);
+            enrich(&mut snapshot.igpu_power_w, gpu.power_w);
+            enrich(&mut snapshot.igpu_vram_used_mb, gpu.vram_used_mb);
+            if used_adlx {
+                snapshot.gpu_telemetry_source = if kept_pm { AdlxAndPmTable } else { Adlx };
+            }
+        } else {
+            enrich(&mut snapshot.dgpu_temp_c, gpu.temp_c);
+            enrich(&mut snapshot.dgpu_util_percent, gpu.usage_percent);
+            if used_adlx {
+                snapshot.gpu_telemetry_source = if used_pm { AdlxAndPmTable } else { Adlx };
+            }
+        }
+    }
+
     /// No timer or worker thread. A failed refresh discards the previous PM sample.
     pub fn sample(&mut self, backend: &mut dyn HardwareBackend) -> TelemetrySnapshot {
+        self.sample_with_adlx(backend, None)
+    }
+
+    pub(crate) fn sample_with_adlx(
+        &mut self,
+        backend: &mut dyn HardwareBackend,
+        adlx_gpu: Option<&AdlxGpuState>,
+    ) -> TelemetrySnapshot {
         let mock = backend.kind() == BackendKind::Mock;
         let mut snapshot = if backend.refresh_table().is_ok() {
             backend
@@ -97,6 +142,9 @@ impl TelemetryCollector {
         } else {
             TelemetrySnapshot::default()
         };
+        if let Some(gpu) = adlx_gpu {
+            Self::enrich_adlx(&mut snapshot, gpu);
+        }
         #[cfg(windows)]
         if !mock {
             let need_clocks =
@@ -152,7 +200,12 @@ impl TelemetryCollector {
                     if snapshot.igpu_util_percent.is_none() && igpu.is_some() {
                         // Mark the utilization source and keep the PM-table metrics intact.
                         snapshot.igpu_util_percent = igpu;
-                        snapshot.gpu_telemetry_source = ryzentunerz_common::GpuTelemetrySource::Pdh;
+                        if snapshot.gpu_telemetry_source
+                            == ryzentunerz_common::GpuTelemetrySource::None
+                        {
+                            snapshot.gpu_telemetry_source =
+                                ryzentunerz_common::GpuTelemetrySource::Pdh;
+                        }
                     }
                     let uses_pdh = snapshot.dgpu_util_percent.is_none() && dgpu.is_some();
                     snapshot.dgpu_util_percent = snapshot.dgpu_util_percent.or(dgpu);
@@ -177,6 +230,41 @@ impl TelemetryCollector {
 mod tests {
     use super::*;
     use crate::backend::MockHardwareBackend;
+
+    #[test]
+    fn adlx_fills_missing_apu_metrics_and_reports_sources() {
+        use ryzentunerz_common::GpuTelemetrySource;
+        let gpu = AdlxGpuState {
+            is_apu: true,
+            clock_mhz: Some(1900.),
+            temp_c: Some(71.),
+            usage_percent: Some(95.),
+            power_w: Some(35.),
+            vram_used_mb: Some(1024.),
+            ..Default::default()
+        };
+        let mut sample = TelemetrySnapshot {
+            gpu_telemetry_source: GpuTelemetrySource::PmTable,
+            igpu_clk_mhz: Some(0.),
+            igpu_temp_c: Some(67.),
+            ..Default::default()
+        };
+        TelemetryCollector::enrich_adlx(&mut sample, &gpu);
+        assert_eq!(sample.igpu_clk_mhz, Some(1900.));
+        assert_eq!(sample.igpu_temp_c, Some(67.));
+        assert_eq!(sample.igpu_util_percent, Some(95.));
+        assert_eq!(sample.igpu_power_w, Some(35.));
+        assert_eq!(sample.igpu_vram_used_mb, Some(1024.));
+        assert_eq!(
+            sample.gpu_telemetry_source,
+            GpuTelemetrySource::AdlxAndPmTable
+        );
+
+        let mut sample = TelemetrySnapshot::default();
+        TelemetryCollector::enrich_adlx(&mut sample, &gpu);
+        assert_eq!(sample.igpu_temp_c, Some(71.));
+        assert_eq!(sample.gpu_telemetry_source, GpuTelemetrySource::Adlx);
+    }
 
     #[test]
     fn ignores_empty_or_reset_cpu_counters() {

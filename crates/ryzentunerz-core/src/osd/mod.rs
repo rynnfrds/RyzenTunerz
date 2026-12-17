@@ -1,7 +1,7 @@
 use ryzentunerz_common::{OsdConfig, OsdMetrics, OsdStatus};
 
 #[cfg(windows)]
-mod etw;
+pub(crate) mod etw;
 #[cfg(windows)]
 mod win32;
 

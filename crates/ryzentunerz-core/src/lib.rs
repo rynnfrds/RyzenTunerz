@@ -1,5 +1,8 @@
 pub mod adaptive;
+mod adlx;
+mod autotune;
 pub mod backend;
+mod benchmark;
 pub mod config;
 pub mod cooling;
 pub mod core;

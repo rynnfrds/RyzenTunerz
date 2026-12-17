@@ -186,7 +186,7 @@ pub fn delete_profile(profiles: &mut Vec<Profile>, id: &str) -> Result<(), Profi
     Ok(())
 }
 
-fn insert_custom(
+pub(crate) fn insert_custom(
     profiles: &mut Vec<Profile>,
     mut profile: Profile,
 ) -> Result<Profile, ProfileError> {

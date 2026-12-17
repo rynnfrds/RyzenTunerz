@@ -1,9 +1,12 @@
 mod app_boost;
 pub mod ipc_server;
+mod performance;
 
 use crate::{
     adaptive::AdaptiveEngine,
+    adlx::Adlx,
     backend::{self, HardwareBackend, MockHardwareBackend},
+    benchmark::Benchmarks,
     config, cooling,
     diagnostics::{DiagnosticsEngine, ForegroundCpuSampler},
     events::{self, SystemEvent},
@@ -281,6 +284,8 @@ fn adaptive_windows_state(power: &PowerState, ac: bool) -> AdvancedProcessorPowe
 
 pub struct CoreApp {
     is_mock: bool,
+    adlx: Adlx,
+    runs: performance::PerformanceRuns,
     persist_config: bool,
     config_path: PathBuf,
     config: RyzenTunerzConfig,
@@ -511,8 +516,20 @@ impl CoreApp {
             )
         };
         let cooling = cooling::inspect(&firmware);
+        let adlx = if is_mock {
+            Adlx::default()
+        } else {
+            Adlx::probe(&hardware.gpus)
+        };
+        let (benchmarks, benchmark_warning) =
+            Benchmarks::load((persist_config && !is_mock).then_some(config_path.as_path()));
         let mut app = Self {
             is_mock,
+            adlx,
+            runs: performance::PerformanceRuns {
+                benchmarks,
+                ..Default::default()
+            },
             persist_config,
             config_path,
             config: cfg,
@@ -555,6 +572,12 @@ impl CoreApp {
             mock_ac_override: None,
             mock_battery_override: None,
         };
+
+        app.refresh_optional_capabilities();
+        cooling::enrich_adlx(&mut app.cooling, app.adlx.status());
+        if let Some(warning) = benchmark_warning {
+            app.push_event(EventSeverity::Warning, "benchmark", warning);
+        }
 
         app.push_event(
             EventSeverity::Info,
@@ -652,7 +675,10 @@ impl CoreApp {
             osd_status: self.osd.status(),
             config: self.config.clone(),
             recent_events: self.recent_events.iter().cloned().collect(),
-            ..Default::default()
+            adlx: self.adlx.status().clone(),
+            benchmark: self.runs.benchmarks.state.clone(),
+            benchmark_history: self.runs.benchmarks.history.clone(),
+            autotune: self.runs.autotune.state.clone(),
         }
     }
 
@@ -805,7 +831,13 @@ impl CoreApp {
 
     pub fn refresh_telemetry(&mut self) -> TelemetrySnapshot {
         self.refresh_power_state();
-        let mut snap = self.telemetry_collector.sample(&mut *self.backend);
+        let gpu = self.adlx.sample();
+        let mut snap = self
+            .telemetry_collector
+            .sample_with_adlx(&mut *self.backend, gpu);
+        if gpu.is_some() {
+            cooling::enrich_adlx(&mut self.cooling, self.adlx.status());
+        }
         if let Some(ac) = self.mock_ac_override {
             snap.ac_online = ac;
         }
@@ -952,6 +984,7 @@ impl CoreApp {
         profile_id: &str,
         is_app_override: bool,
     ) -> Result<RequestedVsActual, String> {
+        self.stop_autotune_for("Profile selection ended AutoTune")?;
         let profile = profiles::find_profile(&self.config.profiles, profile_id)
             .cloned()
             .ok_or_else(|| format!("Profile not found: {profile_id}"))?;
@@ -1017,6 +1050,7 @@ impl CoreApp {
     }
 
     pub fn restore_oem_internal(&mut self) -> Result<RequestedVsActual, String> {
+        self.stop_autotune_for("OEM restore ended AutoTune")?;
         self.release_app_boost();
         self.release_background_efficiency();
         self.reset_adaptive();
@@ -1057,6 +1091,14 @@ impl CoreApp {
     }
 
     pub fn handle_system_event(&mut self, event: SystemEvent) {
+        if matches!(
+            event,
+            SystemEvent::Suspend | SystemEvent::Resume | SystemEvent::AcPowerChanged { .. }
+        ) && let Err(err) = self.stop_autotune_for("System power change ended AutoTune")
+        {
+            self.push_event(EventSeverity::Error, "autotune", err);
+            return;
+        }
         match event {
             SystemEvent::Suspend => {
                 self.push_event(EventSeverity::Info, "events", "System suspending");
@@ -1309,6 +1351,9 @@ impl CoreApp {
     }
 
     pub fn handle_foreground_app_changed(&mut self, pid: u32, exe_name: &str, full_path: &str) {
+        if self.runs.autotune.running() || self.runs.autotune.dirty.is_some() {
+            return;
+        }
         let same_pid = self
             .app_rule_target
             .as_ref()
@@ -1441,6 +1486,9 @@ impl CoreApp {
     }
 
     pub fn run_watchdog_check(&mut self) -> bool {
+        if self.runs.autotune.running() || self.runs.autotune.dirty.is_some() {
+            return false;
+        }
         if !self.config.watchdog.enabled
             || !self.last_verified_limits.as_ref().is_some_and(|expected| {
                 matches!(
@@ -1547,6 +1595,9 @@ impl CoreApp {
     }
 
     pub fn run_adaptive_step(&mut self, now_ms: u64) -> bool {
+        if self.runs.autotune.running() || self.runs.autotune.dirty.is_some() {
+            return false;
+        }
         if !self.config.adaptive.enabled {
             self.reset_adaptive();
             return false;
@@ -1739,6 +1790,17 @@ impl CoreApp {
     }
 
     pub fn handle_tray_command(&mut self, cmd: TrayCommand) -> bool {
+        if matches!(
+            cmd,
+            TrayCommand::SelectProfile(_)
+                | TrayCommand::SetWindowsPowerMode(_)
+                | TrayCommand::ToggleAdaptive
+                | TrayCommand::RestoreOemSettings
+        ) && let Err(err) = self.stop_autotune_for("Tray tuning command ended AutoTune")
+        {
+            self.push_event(EventSeverity::Error, "autotune", err);
+            return false;
+        }
         match cmd {
             TrayCommand::SelectProfile(profile_id) => {
                 self.take_app_override();
@@ -1852,6 +1914,7 @@ impl CoreApp {
             hardware::effective_capabilities(self.hardware.family, self.backend.status().available);
         update_processor_capabilities(&mut self.capabilities, &self.power_state);
         self.last_verified_limits = None;
+        self.refresh_optional_capabilities();
     }
 
     fn import_full_config(&mut self, content: &str) -> Result<(), (&'static str, String)> {
@@ -1924,6 +1987,7 @@ impl CoreApp {
                 .map_err(|err| ("config_save_failed", err.to_string()))?;
         }
         self.config = imported;
+        self.refresh_optional_capabilities();
         if paths_changed && !self.is_mock {
             self.reload_backend();
         }
@@ -1947,7 +2011,43 @@ impl CoreApp {
         Ok(())
     }
 
+    fn performance_response(&self, result: Result<(), String>, code: &str) -> (IpcResponse, bool) {
+        let response = match result {
+            Ok(()) => IpcResponse::Status(Box::new(self.status_snapshot())),
+            Err(message) => IpcResponse::Error {
+                code: code.into(),
+                message,
+            },
+        };
+        (response, false)
+    }
+
     pub fn handle_ipc_request(&mut self, req: IpcRequest) -> (IpcResponse, bool) {
+        if matches!(
+            req,
+            IpcRequest::ApplyProfile { .. }
+                | IpcRequest::ApplyAdHocTuning { .. }
+                | IpcRequest::DeleteProfile { .. }
+                | IpcRequest::SetWindowsPowerMode { .. }
+                | IpcRequest::SetWindowsPowerPlan { .. }
+                | IpcRequest::SetProcessorPowerSettings { .. }
+                | IpcRequest::SetAdvancedProcessorPower { .. }
+                | IpcRequest::SetAdaptiveConfig { .. }
+                | IpcRequest::RestoreOemSettings
+                | IpcRequest::RecaptureOemSnapshot
+                | IpcRequest::UpdateSettings { .. }
+                | IpcRequest::ImportFullConfigToml { .. }
+                | IpcRequest::GrantConsent { .. }
+        ) && let Err(message) = self.stop_autotune_for("Tuning command ended AutoTune")
+        {
+            return (
+                IpcResponse::Error {
+                    code: "autotune_rollback_failed".into(),
+                    message,
+                },
+                false,
+            );
+        }
         match req {
             IpcRequest::GetStatus { include_telemetry } => {
                 if include_telemetry {
@@ -2195,21 +2295,55 @@ impl CoreApp {
                     false,
                 ),
             },
-            IpcRequest::SetAdlx3DSettings { .. }
-            | IpcRequest::StartBenchmark { .. }
-            | IpcRequest::CancelBenchmark
-            | IpcRequest::DeleteBenchmark { .. }
-            | IpcRequest::SetBenchmarkBaseline { .. }
-            | IpcRequest::StartAutoTune { .. }
-            | IpcRequest::CancelAutoTune
-            | IpcRequest::ApplyAutoTuneBest { .. }
-            | IpcRequest::RollbackAutoTune => (
-                IpcResponse::Error {
-                    code: "not_yet_implemented".into(),
-                    message: "This command is reserved for a later engineering phase.".into(),
-                },
-                false,
-            ),
+            IpcRequest::SetAdlx3DSettings { settings } => {
+                let result = if self.runs.benchmarks.running() || self.runs.autotune.running() {
+                    Err("Wait for the capture to finish before changing GPU settings".into())
+                } else {
+                    self.adlx.set_settings(&settings)
+                };
+                self.performance_response(result, "adlx_settings_failed")
+            }
+            IpcRequest::StartBenchmark { config } => {
+                let result = if self.runs.autotune.running() {
+                    Err("AutoTune owns the active capture".into())
+                } else {
+                    self.start_benchmark(config, Instant::now())
+                };
+                self.performance_response(result, "benchmark_start_failed")
+            }
+            IpcRequest::CancelBenchmark => {
+                let result = if self.runs.autotune.running() {
+                    Err("Cancel AutoTune to stop its capture".into())
+                } else {
+                    self.runs.benchmarks.cancel();
+                    Ok(())
+                };
+                self.performance_response(result, "benchmark_cancel_failed")
+            }
+            IpcRequest::DeleteBenchmark { id } => {
+                let result = self.runs.benchmarks.delete(&id);
+                self.performance_response(result, "benchmark_delete_failed")
+            }
+            IpcRequest::SetBenchmarkBaseline { id } => {
+                let result = self.runs.benchmarks.set_baseline(&id);
+                self.performance_response(result, "benchmark_baseline_failed")
+            }
+            IpcRequest::StartAutoTune { config } => {
+                let result = self.start_autotune(config, Instant::now());
+                self.performance_response(result, "autotune_start_failed")
+            }
+            IpcRequest::CancelAutoTune => {
+                let result = self.cancel_autotune();
+                self.performance_response(result, "autotune_cancel_failed")
+            }
+            IpcRequest::ApplyAutoTuneBest { save_profile_name } => {
+                let result = self.apply_autotune_best(save_profile_name);
+                self.performance_response(result, "autotune_apply_failed")
+            }
+            IpcRequest::RollbackAutoTune => {
+                let result = self.rollback_autotune();
+                self.performance_response(result, "autotune_rollback_failed")
+            }
             IpcRequest::SetAdaptiveConfig { config } => {
                 self.config.adaptive = config;
                 config::normalize_config(&mut self.config);
@@ -2423,6 +2557,7 @@ impl CoreApp {
                 if let Some(path) = presentmon_path {
                     // An omitted v1 field keeps the existing selection. An empty string clears it.
                     self.config.presentmon_path = (!path.trim().is_empty()).then_some(path);
+                    self.refresh_optional_capabilities();
                 }
 
                 if paths_changed && !self.is_mock {
@@ -2636,6 +2771,7 @@ fn run_daemon_with_options(
 
     loop {
         let now = Instant::now();
+        app.tick_autotune(now);
         if app.config.adaptive.enabled {
             let deadline = next_adaptive_deadline
                 .get_or_insert_with(|| now + Duration::from_millis(app.adaptive_interval_ms()));
@@ -2671,6 +2807,7 @@ fn run_daemon_with_options(
             next_adaptive_deadline,
             next_watchdog_deadline,
             next_osd_deadline,
+            app.performance_deadline(now),
         ]
         .into_iter()
         .flatten()
@@ -2728,6 +2865,10 @@ fn run_daemon_with_options(
         }
     }
 
+    app.runs.benchmarks.cancel();
+    if let Err(err) = app.stop_autotune_for("Daemon shutdown") {
+        app.push_event(EventSeverity::Error, "autotune", err);
+    }
     app.release_app_boost();
     app.release_background_efficiency();
     app.reset_adaptive();
@@ -2809,6 +2950,16 @@ pub fn run_smoke_test() -> Result<(), CoreError> {
         );
     }
     println!("Cooling        : {}", cooling.explanation);
+    let status = Adlx::smoke_probe(&real_hw.gpus);
+    println!(
+        "ADLX status    : available={} initialized={} DLL={:?} error={:?}",
+        status.available, status.initialized, status.dll_path, status.error
+    );
+    println!("ADLX GPU       : {:?}", status.gpu);
+    println!("ADLX caps      : {:?}", status.capabilities);
+    for note in &status.unsupported_notes {
+        println!("ADLX limit     : {note}");
+    }
 
     let smoke_cfg = env::temp_dir().join(format!("ryzentunerz-smoke-{}.toml", std::process::id()));
     let mut app = CoreApp::new(true, Some(&smoke_cfg))?;

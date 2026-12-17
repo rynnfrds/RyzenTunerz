@@ -150,6 +150,16 @@ struct CaptureState {
     target_since: u64,
     target_exe_lower: Option<String>,
     pid_exe_match: HashMap<u32, bool>,
+    benchmark: Option<BenchmarkFrames>,
+}
+
+struct BenchmarkFrames {
+    pid: u32,
+    start: u64,
+    end: u64,
+    previous: Option<u64>,
+    intervals: Vec<f32>,
+    overflowed: bool,
 }
 
 pub(super) struct FrameCapture {
@@ -279,6 +289,24 @@ impl FrameCapture {
 
     fn record_present(&self, pid: u32, timestamp: u64) {
         let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(frames) = &mut state.benchmark {
+            if pid == frames.pid
+                && (frames.start..=frames.end).contains(&timestamp)
+                && frames.previous.is_none_or(|previous| timestamp > previous)
+            {
+                if let Some(previous) = frames.previous {
+                    if frames.intervals.len() == crate::benchmark::MAX_FRAMES {
+                        frames.overflowed = true;
+                    } else {
+                        frames
+                            .intervals
+                            .push((timestamp - previous) as f32 / 1000.0);
+                    }
+                }
+                frames.previous = Some(timestamp);
+            }
+            return;
+        }
         let primary = self.primary_pid.load(Ordering::Relaxed);
         let render = self.render_pid.load(Ordering::Relaxed);
 
@@ -467,7 +495,7 @@ unsafe extern "system" {
     fn OpenTraceW(logfile: *mut EventTraceLogfile) -> PROCESSTRACE_HANDLE;
 }
 
-pub(super) struct EtwFpsSession {
+pub(crate) struct EtwFpsSession {
     controller: CONTROLTRACE_HANDLE,
     trace: Option<PROCESSTRACE_HANDLE>,
     worker: Option<JoinHandle<()>>,
@@ -476,25 +504,74 @@ pub(super) struct EtwFpsSession {
 
 impl EtwFpsSession {
     pub(super) fn start() -> Result<Self, String> {
-        Self::open().map_err(|err| {
-            if err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
-                "Run as Administrator for live ETW FPS capture".into()
-            } else {
-                format!("Live ETW FPS capture unavailable: {err}")
-            }
-        })
+        Self::open(SESSION_NAME, None).map_err(Self::capture_error)
     }
 
-    fn open() -> io::Result<Self> {
+    pub(crate) fn start_benchmark(pid: u32, duration_s: u32) -> Result<Self, String> {
+        let name = format!("RyzenTunerzBench{}", std::process::id());
+        Self::open(&name, Some((pid, duration_s))).map_err(Self::capture_error)
+    }
+
+    fn capture_error(err: io::Error) -> String {
+        if err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
+            "Run as Administrator for live ETW FPS capture".into()
+        } else {
+            format!("Live ETW FPS capture unavailable: {err}")
+        }
+    }
+
+    pub(crate) fn drain_benchmark(&self, finishing: bool) -> Result<Vec<f32>, String> {
+        if finishing {
+            use windows_sys::Win32::System::Diagnostics::Etw::EVENT_TRACE_CONTROL_QUERY;
+            let mut properties = TraceProperties::new();
+            let result = unsafe {
+                ControlTraceW(
+                    self.controller,
+                    null(),
+                    properties.as_mut_ptr(),
+                    EVENT_TRACE_CONTROL_QUERY,
+                )
+            };
+            check(result)
+                .map_err(|err| format!("Cannot check ETW frame capture for lost events: {err}"))?;
+            if properties.properties.EventsLost != 0
+                || properties.properties.RealTimeBuffersLost != 0
+            {
+                return Err("Native ETW lost events during capture".into());
+            }
+        }
+        let mut state = self
+            .capture
+            .state
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let frames = state.benchmark.as_mut().expect("benchmark session");
+        if frames.overflowed {
+            return Err("ETW benchmark frame buffer overflowed".into());
+        }
+        Ok(std::mem::take(&mut frames.intervals))
+    }
+
+    pub(crate) fn flush_benchmark(&self) {
+        self.capture.flush();
+    }
+
+    fn open(name: &str, benchmark: Option<(u32, u32)>) -> io::Result<Self> {
         let capture = Arc::new(FrameCapture::new()?);
-        let mut logger_name: Vec<u16> = SESSION_NAME.encode_utf16().chain([0]).collect();
-        unsafe {
-            ControlTraceW(
-                CONTROLTRACE_HANDLE { Value: 0 },
-                logger_name.as_ptr(),
-                TraceProperties::new().as_mut_ptr(),
-                EVENT_TRACE_CONTROL_STOP,
-            );
+        if let Some((pid, duration_s)) = benchmark {
+            let start = capture.now_micros().ok_or_else(io::Error::last_os_error)?;
+            capture.state.lock().unwrap().benchmark = Some(BenchmarkFrames {
+                pid,
+                start,
+                end: start + u64::from(duration_s) * 1_000_000,
+                previous: None,
+                intervals: Vec::new(),
+                overflowed: false,
+            });
+        }
+        let mut logger_name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        if benchmark.is_none() {
+            stop_named_trace(name);
         }
         let mut controller = CONTROLTRACE_HANDLE { Value: 0 };
         let error = unsafe {
@@ -553,7 +630,7 @@ impl EtwFpsSession {
         Ok(session)
     }
 
-    pub(super) fn is_running(&self) -> bool {
+    pub(crate) fn is_running(&self) -> bool {
         self.worker
             .as_ref()
             .is_some_and(|worker| !worker.is_finished())
@@ -581,6 +658,18 @@ impl Drop for EtwFpsSession {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+    }
+}
+
+pub(crate) fn stop_named_trace(name: &str) {
+    let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    unsafe {
+        ControlTraceW(
+            CONTROLTRACE_HANDLE { Value: 0 },
+            name.as_ptr(),
+            TraceProperties::new().as_mut_ptr(),
+            EVENT_TRACE_CONTROL_STOP,
+        );
     }
 }
 

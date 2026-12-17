@@ -422,36 +422,40 @@ pub(crate) fn foreground_policy(
     )
 }
 
+pub(crate) fn process_snapshot() -> Vec<(u32, String)> {
+    let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if raw == INVALID_HANDLE_VALUE {
+        return Vec::new();
+    }
+    let snapshot = Handle(raw);
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut ok = unsafe { Process32FirstW(snapshot.0, &mut entry) };
+    let mut processes = Vec::new();
+    while ok != 0 {
+        let end = entry
+            .szExeFile
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(entry.szExeFile.len());
+        processes.push((
+            entry.th32ProcessID,
+            String::from_utf16_lossy(&entry.szExeFile[..end]),
+        ));
+        ok = unsafe { Process32NextW(snapshot.0, &mut entry) };
+    }
+    processes
+}
+
 impl BackgroundPlatform for Windows {
     fn foreground(&self) -> Option<u32> {
         crate::events::foreground_pid()
     }
 
     fn processes(&self) -> Vec<(u32, String)> {
-        let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-        if raw == INVALID_HANDLE_VALUE {
-            return Vec::new();
-        }
-        let snapshot = Handle(raw);
-        let mut entry = PROCESSENTRY32W {
-            dwSize: size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        let mut ok = unsafe { Process32FirstW(snapshot.0, &mut entry) };
-        let mut processes = Vec::new();
-        while ok != 0 {
-            let end = entry
-                .szExeFile
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(entry.szExeFile.len());
-            processes.push((
-                entry.th32ProcessID,
-                String::from_utf16_lossy(&entry.szExeFile[..end]),
-            ));
-            ok = unsafe { Process32NextW(snapshot.0, &mut entry) };
-        }
-        processes
+        process_snapshot()
     }
 
     fn apply(
