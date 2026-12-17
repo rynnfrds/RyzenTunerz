@@ -1,95 +1,71 @@
-# RyzenTunerz
+﻿# RyzenTunerz
 
-**Maximum control, minimum overhead.**
+RyzenTunerz is a native Windows tuning and telemetry utility for AMD Ryzen Mobile systems. It is written in Rust and separates a small background core from an on-demand egui desktop UI.
 
-RyzenTunerz is a lightweight, native Windows desktop tuning utility written in Rust for AMD Ryzen Mobile processors, built with **AMD Ryzen 5 6600H (Rembrandt)** as the primary target while supporting additional Ryzen Mobile families via capability detection.
+- **Core** runs the tray, hardware services, policy checks, and local IPC. It blocks on events while optional periodic features are disabled.
+- **UI** opens only when needed. Its 12 pages use a Swiss-editorial layout, Dark and Light themes, and a collapsible sidebar grouped into Workspace, Performance, Analysis, and System.
+- **Common** contains the shared v1 configuration types and frozen JSON-line IPC contract.
 
-It replaces heavy managed/browser-hosted runtimes (Electron, WebView2, `.NET`) with a strict two-process split:
+## Features
 
-- **`ryzentunerz.exe` (~1.07 MB):** Event-driven background core, native Win32 system tray (`Shell_NotifyIconW`), safety validator, OEM snapshot manager, and hardened Named Pipe IPC server. Uses **~1.68 MB Private Working Set** and **0% idle CPU** with zero GUI dependencies.
-- **`ryzentunerz-ui.exe` (~4.37 MB):** On-demand Swiss-editorial `egui` settings application (`eframe` + `glow`). Launches only when opened from the tray and exits completely when closed, returning 100% of GUI and OpenGL memory back to the OS.
+- **Capability-aware Ryzen tuning:** optional runtime loading of libryzenadj, a RyzenAdj CLI fallback, and PowerOnly mode when the SMU backend is missing or blocked. Requests are checked against family limits and current firmware readback. Curve Optimizer and iGPU clock requests require explicit consent.
+- **Profiles and recovery:** OEM-relative built-in profiles, custom profile import/export, an OEM snapshot, sleep-resume recovery, and requested-versus-actual reporting for applied, clamped, rejected, unsupported, and unverified settings.
+- **Windows processor power controls:** Windows Power Plan and Power Mode controls, plus AC/DC boost, EPP, scaling, frequency, and core-parking policies through powrprof.dll. Capabilities are checked against the active plan; autonomous CPPC status is reported when Windows exposes it.
+- **Adaptive Performance and Intelligent APU Balancer:** optional, bounded power adjustments use thermal/load history, cooldowns, power source, and GPU signals. The APU balancing heuristic can preserve shared CPU/iGPU headroom when telemetry indicates a saturated integrated GPU. Its classification is a hypothesis to validate with a workload benchmark, not a promise of higher FPS.
+- **Benchmarks and AutoTune:** PresentMon can be selected through presentmon_path or discovered as an optional executable. Native ETW is the fallback. AutoTune compares captured candidates, applies thermal and safety bounds, restores the original settings between trials, and leaves the winning candidate for explicit review.
+- **Diagnostics:** bottleneck findings include the supporting measurements, observation period, and confidence. Findings are advisory and are not automatically applied.
+- **AMD ADLX:** optional integration with amdadlx64.dll from the AMD driver provides GPU telemetry and capability-gated Radeon 3D controls. Manual GPU clock, VRAM, and fan control remain unavailable when the driver or firmware does not expose them.
+- **Memory, cooling, and processes:** SMBIOS memory topology and chassis diagnostics; a local memory bandwidth microbenchmark; per-app High QoS/EcoQoS, CPU Sets, and constrained affinity options; and a background-process efficiency mode.
+- **Honest capability reporting:** unavailable sensors and writes are shown as unavailable or unverified. SMBIOS device count is not treated as proof of memory channel topology. The Win11 timer note explains that a 1 ms request from the daemon does not guarantee a 1 ms timer for a game process.
 
----
+## Measured --mock footprint
 
-## Core Features
+Release benchmark script, 10-second idle window, before commit 3037917 and after commit 2519ebf. The script measures process startup, IPC, UI lifetime, and memory with mock hardware. It does not measure live tuning or game performance.
 
-- **Hardware Capability Detection (`hardware`):** Native x86_64 `CPUID` detection matching RyzenAdj `v0.19.0` family tables (`Raven` through `FireRange`, with primary verification on `Rembrandt`), hybrid GPU detection (iGPU vs dGPU), and pre-flight Windows security diagnostics (token elevation, VBS/HVCI registry status, PawnIO service status, and `libryzenadj.dll` discovery).
-- **Safety-First Hardware Tuning (`safety` & `backend`):**
-  - Dynamically loads `libryzenadj.dll` (`LGPL-3.0`) at runtime (with `ryzenadj.exe` CLI fallback or safe `PowerOnly` degradation when absent/blocked).
-  - Enforces family-specific bounds and `STAPM <= Slow PPT <= Fast PPT` hierarchy checks, refreshing PM-table readback before each power-limit write.
-  - Distinguishes **Requested vs Actual Applied** limits via post-apply PM table readback (`Applied`, `ClampedByFirmware`, `RejectedByFirmware`, `Unsupported`, `SkippedNoConsent`).
-  - Captures an initial **OEM Baseline Snapshot** with separate AC and DC Windows processor settings. At startup, verified PM-table limits can replace a matching fallback baseline. **Restore OEM Settings** uses the saved baseline.
-  - Gates voltage/frequency overrides (**Curve Optimizer all-core**, **iGPU clock**, and **iGPU/FCLK min-max clock ranges**) behind explicit user consent.
-  - Exposes capability-gated **VRM current limits (TDC/EDC VDD and SoC)**, **APU/dGPU skin temperature limits**, **SMU CPU power hints**, and **min/max iGPU and FCLK clock ranges** where RyzenAdj supports the detected family. Clock ranges report `NotVerified` because no PM readback exists.
-  - Detects BIOS/EC resets after sleep/suspend (`WM_POWERBROADCAST`) and automatically re-applies verified limits when enabled.
-- **OEM-Relative Performance Profiles (`profiles`):** Built-in presets (`OEM Default`, `Eco`, `Balanced`, `Performance`, `Gaming`) scale dynamically relative to your hardware's OEM baseline rather than hardcoding one universal TDP. Supports full Custom profile CRUD, duplication, and TOML import/export.
-- **Ryzen 5 6600H reference bounds.** Rembrandt STAPM is capped at 54 W and Tctl at 95 °C. Fast and Slow PPT share a separate 90 W software ceiling. [Hardware Compatibility](docs/HARDWARE_COMPATIBILITY.md)
-- **Separate Windows Power Plan & Power Mode (`power`):** Explicitly separates traditional Windows Power Plans (`PowerGetActiveScheme` / `PowerSetActiveScheme`, AC/DC `PROCBSTMODE`, `PROCTHROTTLEMIN`, `PROCTHROTTLEMAX`, `PROCFREQMAX`, `CPMINCORES`) from the Windows 10/11 Power Mode overlay slider (`PowerGetEffectiveOverlayScheme` / `PowerSetActiveOverlayScheme`). Optional per-profile **CPU max frequency** and **minimum unparked cores** are read back and included in OEM restore.
-- **Event-Driven Per-App Profiles (`events`):** Uses `SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` and `QueryFullProcessImageNameW` (zero polling, zero process injection) with priority-ordered rules and automatic previous-profile restoration when switching away. Rules can optionally apply a temporary **Game Boost** (process priority, temporary core parking disable through `CPMINCORES`, and a 1 ms timer request) while the matched app is focused and restore it on focus loss or normal daemon exit.
-- **Optional Adaptive Performance (`adaptive`):** Disabled by default (stopping background telemetry completely when off). When enabled, applies bounded STAPM adjustments using thermal hysteresis, CPU load hysteresis, cooldowns, AC/DC policy, discrete GPU headroom yielding, and an independent timer deadline.
-- **Native System Tray (`tray`):** Dynamic GDI icons reflecting the active profile, complete profile & Windows Power Mode menus, Adaptive toggle, and OEM Restore without spawning a GUI renderer.
+| Metric | Before | After |
+|---|---:|---:|
+| Startup to IPC ready | 498 ms | 242 ms |
+| Core idle CPU | 0% | 0% |
+| Core idle private working set | 4.09 MB | 1.56 MB |
+| Core idle working set | 10.85 MB | 10.25 MB |
+| Core idle private commit | 2.19 MB | 2.27 MB |
+| UI open working set | 98.65 MB | 93.43 MB |
+| UI open private working set | 71.80 MB | 63.88 MB |
+| Combined release binaries | 6.12 MB | 7.08 MB |
 
----
+See [BENCHMARKS.md](docs/BENCHMARKS.md) for the full metric table, smoke-test transcript, package sizes, dependencies, and limitations.
 
-## Measured Footprint (AMD Ryzen 5 6600H, Windows 11 Pro)
+## Quick start
 
-Measured on compiled release binaries (`opt-level = "z"`, `lto = true`, `strip = true`, `codegen-units = 1`, `panic = "abort"`) in `--mock` mode with adaptive disabled:
+### Safe evaluation
 
-| Metric | Measured Result |
-|---|---|
-| `ryzentunerz.exe` Binary Size | **1.07 MB** |
-| `ryzentunerz-ui.exe` Binary Size | **4.37 MB** (Total **5.44 MB**) |
-| Startup Time to Named Pipe IPC Ready | **183 ms** |
-| Background Idle CPU (15 s window, Adaptive OFF) | **0%** |
-| Background Private Working Set (Idle) | **1.68 MB** (`10.82 MB` total WS, `3.06 MB` private commit) |
-| GUI Open Private Working Set (`ryzentunerz-ui.exe`) | **64.04 MB** (`96.79 MB` total WS) |
-| Background Private Working Set After Closing GUI | **1.76 MB** (`0 MB` GUI footprint) |
+The smoke test reads host hardware and Windows state, then exercises tuning, consent, IPC, and OEM restore through the mock backend. It performs no hardware mutations.
 
-See [BENCHMARKS.md](docs/BENCHMARKS.md) for full methodology and caveats.
-
----
-
-## Quick Start
-
-### 1. Safe Evaluation (`--smoke-test` / `--mock`)
-You can inspect real read-only hardware/security detection and test the full tray, IPC, and GUI without touching hardware registers or Windows power plans:
-
-```powershell
-# Read-only hardware & security probe + mock end-to-end verification
+~~~powershell
 .\ryzentunerz.exe --smoke-test
-
-# Launch background tray daemon in isolated --mock mode (uses \\.\pipe\RyzenTunerzIpcMock)
 .\ryzentunerz.exe --mock
-```
+~~~
 
-Click **Open Settings** in the system tray to open `ryzentunerz-ui.exe` connected to the mock daemon, or run `.\ryzentunerz-ui.exe --mock` standalone.
+The mock daemon uses a separate pipe. It can be paired with the UI started from the tray or with ryzentunerz-ui.exe --mock.
 
-### 2. Live Hardware Mode
-1. Obtain a compatible `libryzenadj.dll` (`v0.19.0`, `LGPL-3.0` from [FlyGoat/RyzenAdj](https://github.com/FlyGoat/RyzenAdj/releases)) and place it either next to `ryzentunerz.exe` or inside a `libs\` subfolder.
-2. Run `ryzentunerz.exe` (elevated Administrator privileges are typically required by the underlying hardware driver for SMU mailbox writes).
-3. If Windows Memory Integrity (HVCI) blocks `WinRing0x64.sys`, **do not disable Windows security protections**; see [HARDWARE_COMPATIBILITY.md](docs/HARDWARE_COMPATIBILITY.md) and [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
+### Live system
 
----
+Build or unpack the portable distribution, then start the core. A compatible libryzenadj build is optional and required only for SMU tuning; Windows power controls can remain available in PowerOnly mode. Some hardware operations require Administrator elevation. Native ETW capture may also require elevation.
+
+AMD ADLX and PresentMon are optional. ADLX is loaded from the AMD driver installation when available. PresentMon can be configured in Settings or with presentmon_path; native ETW is used when PresentMon is not available.
+
+Never disable Windows HVCI, VBS, Memory Integrity, or Defender protections to make a tuning driver load. See [HARDWARE_COMPATIBILITY.md](docs/HARDWARE_COMPATIBILITY.md) and [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
 
 ## Documentation
 
-- [Architecture Overview](docs/ARCHITECTURE.md)
-- [Hardware Compatibility & Driver Security](docs/HARDWARE_COMPATIBILITY.md)
-- [Benchmarks & Resource Footprint](docs/BENCHMARKS.md)
-- [Build Instructions](docs/BUILD.md)
-- [Troubleshooting Guide](docs/TROUBLESHOOTING.md)
-- [Example Configuration](config.example.toml)
+- [Architecture](docs/ARCHITECTURE.md)
+- [Hardware compatibility](docs/HARDWARE_COMPATIBILITY.md)
+- [Benchmarks and resource usage](docs/BENCHMARKS.md)
+- [Build and packaging](docs/BUILD.md)
+- [Troubleshooting](docs/TROUBLESHOOTING.md)
+- [Feature support matrix](docs/FEATURE_SUPPORT_MATRIX.md)
+- [Example v1 configuration](config.example.toml)
 
----
+## Licensing
 
-## References & Licensing
-
-RyzenTunerz itself is dual-licensed under **MIT OR Apache-2.0** (see [LICENSE](LICENSE)).
-
-Architectural inspiration and upstream references studied during development:
-- [FlyGoat/RyzenAdj](https://github.com/FlyGoat/RyzenAdj) (`LGPL-3.0`) — CPUID family table, `ryzenadj.h` v0.19.0 ABI, SMU capability matrix; loaded dynamically at runtime when supplied by the user.
-- [CPU-Monkey Ryzen 5 6600H](https://www.cpu-monkey.com/en/cpu-amd_ryzen_5_6600h) — primary-target reference specifications documented in [HARDWARE_COMPATIBILITY.md](docs/HARDWARE_COMPATIBILITY.md).
-- [simosako/powermode-tray](https://github.com/simosako/powermode-tray) (`Apache-2.0`) — dynamic `powrprof.dll` Power Mode overlay resolution.
-- [JamesCJ60/Universal-x86-Tuning-Utility](https://github.com/JamesCJ60/Universal-x86-Tuning-Utility) (`GPL-3.0`) — conceptual comparison for presets and adaptive workflows.
-- [microsoft/windows-rs](https://github.com/microsoft/windows-rs) (`MIT OR Apache-2.0`) — `windows-sys` bindings.
-- [emilk/egui](https://github.com/emilk/egui) (`MIT OR Apache-2.0`) — `egui` / `eframe` immediate-mode UI framework.
+RyzenTunerz is dual-licensed under MIT OR Apache-2.0. The packaging script does not fetch optional runtime components such as libryzenadj or PresentMon. It preserves files already placed in the portable output's `libs` directory unless `-CleanLibs` is used. Consult upstream licenses before redistribution.

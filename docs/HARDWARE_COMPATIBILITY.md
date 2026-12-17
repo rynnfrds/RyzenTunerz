@@ -1,79 +1,67 @@
-# Hardware Compatibility & Security Behavior
+﻿# Hardware Compatibility and Verification
 
-## Primary Target Platform
+## Testbed observation
 
-RyzenTunerz is developed and tested against:
-- **Processor:** AMD Ryzen 5 6600H with Radeon Graphics (`Rembrandt`, Zen 3+, CPUID Family `0x19` Model `68` Stepping `1`, Socket FP7, 6 Cores / 12 Threads)
-- **OS:** Windows 11 Pro (`Build 22621`, `x86_64`)
+The release smoke test on 2026-12-17 performed read-only host detection and then mock tuning checks. The host was reported as an ADVAN 1701 with an AMD Ryzen 5 6600H (Rembrandt, Family 0x19, Model 68, Step 1), 6 physical / 12 logical cores, and two enumerated display adapters with has_dgpu=false.
 
-### Ryzen 5 6600H reference specifications
+The smoke output reported:
 
-| Item | Reference |
-|---|---|
-| Process and release | 6 nm, monolithic, Q1 2022 |
-| Integrated graphics | Radeon 660M, 6 compute units / 384 shaders, 1.40-1.90 GHz |
-| Power rating | 45 W TDP, 54 W configurable TDP up, 35 W configurable TDP down |
-| Maximum junction temperature | 95 C |
-| Memory support | Up to 64 GB; LPDDR5-6400 or DDR5-4800 |
+- Windows power plan GameTurbo, Power Mode Balanced, AC connected, battery at 98%.
+- PawnIO installed and running; libryzenadj was not found. The process was not elevated and HVCI was false.
+- 16,384 MiB installed RAM, 14,075 MiB usable, LPDDR5 at 6,400 MT/s, and a firmware-reported aggregate data width of 128 bits.
+- Chassis ADVAN 1701, BIOS 6.03. Cooling is managed by OEM firmware, with no verified fan RPM or control interface in RyzenTunerz.
 
-OEM firmware and cooling determine the limits available on each laptop. [CPU-Monkey Ryzen 5 6600H specifications](https://www.cpu-monkey.com/en/cpu-amd_ryzen_5_6600h)
+These are host observations from a safe smoke run. They do not verify physical tuning writes.
 
-RyzenTunerz uses 45 W as the 6600H fallback baseline. Rembrandt requests are capped at 54 W for STAPM and 95 °C for Tctl. Fast and Slow PPT share a 90 W software ceiling for package power requests. Firmware PM-table readback supplies the installed system's current limits. Restore OEM Settings caps values from older snapshots at the current software ceilings and reports the adjustment.
+## AMD APU and GPU classification
 
-## Supported AMD Ryzen Mobile Families
+Windows adapter enumeration records the display name, vendor, discrete/integrated classification, and PCI matching ID. The classifier test covers the integrated AMD APU pairing:
 
-CPUID family/model mapping and SMU parameter capabilities are derived directly from `FlyGoat/RyzenAdj` (`v0.19.0`, `lib/cpuid.c` and `lib/api.c`):
+- PCI ID: PCI\VEN_1002&DEV_1681
+- Display name: AMD Radeon RX 680 Graphics
+- Classification: AMD integrated adapter, not a discrete GPU
 
-| Family | Architecture | Representative Series | Power Limits (STAPM / Fast / Slow / Tctl) | iGPU Clock (`set_gfx_clk`) | Curve Optimizer (`set_coall`) |
-|---|---|---|---|---|---|
-| `Rembrandt` | Zen 3+ / RDNA 2 | Ryzen 6000H / HS / U (e.g., 6600H) | Supported | Consent-Gated | Consent-Gated (Firmware Dependent) |
-| `Phoenix` / `HawkPoint` | Zen 4 / RDNA 3 | Ryzen 7040 / 8040 | Supported | Consent-Gated | Consent-Gated (Firmware Dependent) |
-| `StrixPoint` / `StrixHalo` / `KrackanPoint` | Zen 5 / RDNA 3.5 | Ryzen AI 300 / Max | Supported | Consent-Gated | Consent-Gated (Firmware Dependent) |
-| `DragonRange` / `FireRange` | Zen 4 / Zen 5 HX | Ryzen 7045HX / 9000HX | Supported | Not Supported | Consent-Gated (Firmware Dependent) |
-| `Cezanne` / `Renoir` / `Lucienne` / `VanGogh` | Zen 2 / Zen 3 | Ryzen 4000 / 5000 Mobile | Supported | Consent-Gated | Consent-Gated (Firmware Dependent) |
-| `Mendocino` | Zen 2 | Ryzen 7020 | Supported | Consent-Gated | Not Supported |
-| `Raven` / `Picasso` / `Dali` | Zen / Zen+ | Ryzen 2000 / 3000 Mobile | Supported | Not Supported | Not Supported |
-| Non-AMD / Desktop / Unsupported | Any | Intel / Unknown AMD | Windows Power Only | Not Supported | Not Supported |
+The release smoke output identified the live ADLX adapter as AMD Radeon RX 680 Graphics. The smoke transcript does not print its PCI ID; the exact ID/name pairing above is covered by the source classifier test.
 
-> **Firmware Note:** Even when a Ryzen family exposes an SMU command opcode in RyzenAdj, individual laptop OEM BIOS/EC firmware may clamp values (reported as `ClampedByFirmware`) or reject commands (reported as `RejectedByFirmware`). RyzenTunerz surfaces every firmware clamp or rejection transparently in the **Requested vs Actual** table and event log.
+## Optional AMD ADLX probe
 
-## Tuning Pack Capabilities by Family
+The read-only host probe loaded amdadlx64.dll from the Windows system directory. It identified AMD Radeon RX 680 Graphics, driver 32.0.13031.3015, as an APU. One sampled telemetry reading was 100% usage, 1,900 MHz, 73 C, 36 W, and 1,718 MiB VRAM use. These values are a point-in-time sample, not a performance claim.
 
-Derived from `libryzenadj` `v0.19.0` dispatch (`lib/api.c`) and verified against the bundled header (`ryzenadj.h`):
+The driver reported support for five Radeon 3D controls: Anti-Lag, Radeon Boost, Radeon Chill, Frame Rate Target Control (FRTC), and Image Sharpening. GPU usage, clock, temperature, power, and VRAM metrics were also available. The probe reported no hotspot temperature, fan RPM, manual GPU clock tuning, VRAM tuning, or fan control. Those controls are unavailable on this testbed with its current OEM firmware and driver.
 
-| Capability | Families enabled | Notes |
-|---|---|---|
-| VRM current limits (`vrm_current`, `vrmmax`, `vrmsoc`, `vrmsocmax`) | All supported Ryzen Mobile families | PM readback available; mA tolerance 1000 mA. |
-| Skin temperature limits (`apu_skin_temp`, `dgpu_skin_temp`) | Renoir, Lucienne, Cezanne, VanGogh, Rembrandt, Mendocino, Phoenix, HawkPoint, StrixPoint | On StrixPoint only the dGPU skin temperature limit is exposed (APU STT is not dispatched). Firmware may reject values. |
-| Min/max iGPU clock (`min_gfxclk`, `max_gfxclk`) | Raven, Picasso, Dali, Lucienne | Requires consent. No PM readback, so results show `NotVerified`. Not supported on Rembrandt and newer (Zen 2+ dispatching differs from older families). |
-| Min/max FCLK (`min_fclk`, `max_fclk`) | Raven, Picasso, Dali | Requires consent. No PM readback, so results show `NotVerified`. |
-| CPU power hint (`PowerSaving`, `MaxPerformance`) | Families with `power_saving_hint` / `max_performance_hint` capability flags | Exposed in tuning profiles; verified through mock/PM-backed state. |
-| CPU max frequency (`PROCFREQMAX`) and min unparked cores (`CPMINCORES`) | Any Windows plan via `PowerWriteAC/DCValueIndex` | `0 MHz` means unlimited; `100%` unparked disables core parking. Values are read on the active plan and included in OEM snapshot restore. |
-| Per-app Game Boost | Any matching foreground app rule on Windows | Uses `SetPriorityClass`/`GetPriorityClass`, temporary `CPMINCORES=100` on AC and DC with captured restore, and `timeBeginPeriod(1)` in the daemon. No DLL injection. On Windows 11, timer resolution is generally per-process, so the 1 ms request mainly affects the daemon. Restoration occurs on focus loss, rule removal, OEM restore, and normal shutdown; forced termination of the daemon can skip restoration, so re-check priority and Windows power plan defaults if the daemon is killed. |
+ADLX is optional. When the AMD driver DLL or a required interface is absent, the core keeps running and reports the feature unavailable. Settings are checked against ADLX readback when the driver advertises support; physical setting changes were not attempted by the smoke test.
 
----
+## Windows PPM and autonomous CPPC
 
-## Backend Drivers, Windows 11 HVCI/VBS, and Safety
+Windows processor power settings are separate from RyzenAdj SMU controls. The core reads and writes the active power plan through powrprof.dll and capability-gates individual settings for AC and DC. Depending on the active plan, this can include boost mode, minimum/maximum processor state, maximum frequency, EPP, performance scaling policy and thresholds, scaling intervals, and core-parking policy.
 
-RyzenTunerz **never** bundles unsigned kernel drivers, **never** embeds `WinRing0x64.sys`, and **never** asks users to disable Windows Security / Memory Integrity (HVCI).
+Windows can also expose whether autonomous CPPC is enabled for the active power source. When enabled, hardware chooses instantaneous performance within the Windows policy. An EPP or boost-policy request is therefore a policy input, not a fixed clock command or guaranteed benchmark improvement. Firmware and plan support can clamp, reject, or omit individual settings; the UI reports the resulting readback.
 
-### `libryzenadj.dll` and `WinRing0` vs `PawnIO`
-- Upstream `FlyGoat/RyzenAdj` releases (`v0.19.0`, `LGPL-3.0`) historically rely on `WinRing0x64.sys` for ring-0 PCI/SMU access on Windows.
-- On modern Windows 11 systems with **Memory Integrity (HVCI)** enabled or Microsoft Vulnerable Driver Blocklist enforcement active, `WinRing0x64.sys` is blocked by the OS or Windows Defender (`VulnerableDriver:WinNT/Winring0`).
-- **PawnIO** (`PawnIOLib.dll` / `PawnIO.sys`) is a Microsoft-signed kernel driver increasingly adopted across Windows hardware tools as a HVCI-compatible replacement, while official upstream `libryzenadj.dll` builds without PawnIO support may still fail to initialize when HVCI is active.
-- **How RyzenTunerz handles this safely:**
-  1. On startup, `hardware::detect_security_status` checks process elevation, DeviceGuard VBS/HVCI registry status, PawnIO service status, and whether `libryzenadj.dll` / `ryzenadj.exe` is present.
-  2. If `libryzenadj.dll` is missing, non-elevated, or rejected by Windows security (`init_ryzenadj()` returns null or `MemoryAccess`), RyzenTunerz logs the exact reason and falls back cleanly to **`PowerOnly` mode**:
-     - System tray, Windows Power Plans, Windows Power Mode overlays, AC/DC processor boost/state controls, and Windows CPU/battery telemetry remain fully functional.
-     - Unsupported SMU sliders are disabled in the UI instead of crashing or hiding hardware errors.
-  3. Because `libryzenadj.dll` is licensed under `LGPL-3.0`, it is loaded dynamically at runtime via `libloading` and is not statically compiled into `ryzentunerz.exe`.
+## Memory topology and shared bandwidth
 
----
+SMBIOS reports LPDDR5-6400 and 128 aggregate data bits on this host. The tool sums firmware-reported device data widths when available. It does not infer channel count from the number of SMBIOS devices: DDR5 DIMMs can expose two 32-bit subchannels, and LPDDR5 device records can represent subchannels independently. Device count alone does not establish memory-controller channel count or board wiring.
 
-## Hybrid Graphics & Sensor Availability
+Integrated Radeon graphics share system memory bandwidth with the CPU. The displayed theoretical bandwidth is an estimate based on reported width and transfer speed; it is not a measured application throughput result. Installed-to-usable capacity differences also include hardware reservations.
 
-- Display adapters are enumerated from `HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}` without heavy WMI queries.
-- Virtual display adapters (e.g., `MuMuPlayer`, `Microsoft Basic Display Adapter`) are classified as `Virtual` (`is_discrete = false`).
-- Integrated Radeon APUs (`Radeon 660M`, `680M`, `Vega`, generic `AMD Radeon(TM) Graphics`) are classified as iGPUs (`is_discrete = false`).
-- On systems with a discrete GPU (`NVIDIA`, `Intel Arc`, discrete `Radeon RX`), Adaptive Performance's **dGPU headroom** option can reduce sustained CPU STAPM to preserve shared thermal/power budget.
-- Note: Live **dGPU temperature** is currently `None` unless supplied by an active hardware/mock readout; in live Win32-only monitoring, PDH `\GPU Engine(*)\Utilization Percentage` drives dGPU utilization if available.
+## Cooling and firmware policy
+
+The host's cooling report identifies chassis and BIOS strings from SMBIOS. No verified fan sensor or fan control endpoint was available during the probe. RyzenTunerz does not issue speculative embedded-controller writes; the OEM firmware remains responsible for cooling policy.
+
+Fan telemetry may be enriched by ADLX when that driver reports a GPU fan sensor. That capability is independent from fan-control support.
+
+## Ryzen tuning coverage and limits
+
+The hardware layer classifies supported AMD Ryzen Mobile families and obtains setter capabilities from the RyzenAdj v0.19.0 family mapping. A capability flag means a control is exposed by the software/backend combination; laptop BIOS and firmware may still clamp or reject a write.
+
+Tuning behavior depends on the active backend:
+
+- A compatible runtime libryzenadj library is required for native SMU operations; a RyzenAdj CLI can serve as fallback.
+- If the SMU backend is absent, rejected by Windows security, or unavailable for the processor, PowerOnly mode retains Windows power settings, tray functions, and telemetry that Windows exposes.
+- Curve Optimizer and iGPU clock changes require explicit user consent. Family capability checks, safety bounds, and current PM-table readback still apply.
+- Clock ranges without PM-table readback are shown as unverified. They are not described as measured hardware outcomes.
+
+## Driver security
+
+RyzenTunerz does not bundle an unsigned kernel driver and does not require disabling Windows security protections. It reports elevation, VBS/HVCI status, PawnIO service state, and RyzenAdj backend discovery.
+
+If a third-party tuning driver is blocked, keep HVCI, VBS, Memory Integrity, and Microsoft Defender protections enabled. Use PowerOnly mode or a trusted, signed, platform-compatible backend when available. See [TROUBLESHOOTING.md](TROUBLESHOOTING.md).

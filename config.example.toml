@@ -1,30 +1,29 @@
-# RyzenTunerz Example Configuration (TOML)
-# Copy this file to `ryzentunerz.toml` next to `ryzentunerz.exe` for portable mode,
-# or `%APPDATA%\RyzenTunerz\config.toml` for standard per-user mode.
+# RyzenTunerz v1 example configuration.
+# Copy beside ryzentunerz.exe as ryzentunerz.toml for portable mode, or use
+# %APPDATA%/RyzenTunerz/config.toml for the standard per-user configuration.
 #
-# SAFETY NOTE:
-# - Built-in profiles (OEM Default, Eco, Balanced, Performance, Gaming) are
-#   computed dynamically relative to your hardware's captured OEM baseline.
-# - Curve Optimizer and iGPU clock tuning remain disabled unless explicitly
-#   accepted under [consent].
+# New optional fields have serde defaults and may be omitted from older v1 files.
+# Tuning requests are still gated by hardware capabilities, safety checks, and
+# explicit consent where required.
 
 schema_version = 1
-theme = "dark"                   # "dark" or "light"
+theme = "dark"
 start_with_windows = false
 reapply_on_resume = true
 apply_profile_on_startup = false
 active_profile_id = "oem_default"
 
-# Optional custom backend binary paths (leave omitted for auto-discovery beside exe)
-# ryzenadj_dll_path = "C:\\Path\\To\\libryzenadj.dll"
-# ryzenadj_cli_path = "C:\\Path\\To\\ryzenadj.exe"
+# Optional user-supplied executable paths. Leave unset for auto-discovery.
+# ryzenadj_dll_path = "C:/RyzenTunerz/libs/libryzenadj.dll"
+# ryzenadj_cli_path = "C:/RyzenTunerz/libs/ryzenadj.exe"
+# presentmon_path = "C:/Tools/PresentMon/PresentMon.exe"
 
 [consent]
 curve_optimizer_accepted = false
 igpu_clock_accepted = false
 
 [adaptive]
-enabled = false                  # Disabled by default; stops telemetry timer when false
+enabled = false
 base_interval_ms = 2500
 idle_interval_ms = 6000
 cooldown_ms = 10000
@@ -40,13 +39,26 @@ battery_eco_bias = true
 step_mw = 2500
 min_stapm_mw = 15000
 max_stapm_mw = 54000
+strategy = "balanced"
+igpu_balance_enabled = false
+allow_epp_adaptation = false
+allow_boost_adaptation = false
+observation_window_samples = 12
+ema_alpha = 0.25
 
-# Example Custom Profile (uncomment to customize)
+[background_efficiency]
+enabled = false
+apply_below_normal_priority = false
+target_exes = []
+
+# Example custom profile. This section is intentionally commented out. Review
+# every value against the detected platform before enabling a tuning profile.
+#
 # [[profiles]]
-# id = "quiet_coding"
-# name = "Quiet Coding"
+# id = "example_balanced"
+# name = "Example Balanced"
 # kind = "custom"
-# description = "Low fan noise profile for compilation and editor workloads."
+# description = "Illustrative v1 profile; adapt to the machine."
 # is_builtin = false
 #
 # [profiles.tuning]
@@ -59,11 +71,39 @@ max_stapm_mw = 54000
 #
 # [profiles.windows_power]
 # power_mode = "balanced"
+# power_plan_guid = "381b4222-f694-41f0-9685-ff5bb260df2e"
 # boost_mode = "efficient_aggressive"
 # min_processor_state = 5
 # max_processor_state = 100
+# max_freq_mhz = 0
+# min_parked_cores_pct = 100
+# epp_percent = 45
+# perf_inc_policy = "ideal"
+# perf_dec_policy = "ideal"
+# perf_inc_threshold_pct = 30
+# perf_dec_threshold_pct = 25
+# perf_inc_time = 10
+# perf_dec_time = 10
+# max_parked_cores_pct = 100
+# core_parking_inc_policy = "ideal"
+# core_parking_dec_policy = "ideal"
+# dc_boost_mode = "efficient_enabled"
+# dc_min_processor_state = 5
+# dc_max_processor_state = 100
+# dc_max_freq_mhz = 0
+# dc_min_parked_cores_pct = 100
+# dc_epp_percent = 70
+# dc_perf_inc_policy = "ideal"
+# dc_perf_dec_policy = "ideal"
+# dc_perf_inc_threshold_pct = 30
+# dc_perf_dec_threshold_pct = 25
+# dc_perf_inc_time = 10
+# dc_perf_dec_time = 10
+# dc_max_parked_cores_pct = 100
+# dc_core_parking_inc_policy = "ideal"
+# dc_core_parking_dec_policy = "ideal"
 
-# Example Per-Application Rule (disabled by default)
+# Example app rule. Disabled until edited and explicitly enabled.
 [[app_rules]]
 id = "sample_game_rule"
 name = "Sample Game Profile"
@@ -72,3 +112,12 @@ match_full_path = false
 profile_id = "gaming"
 priority = 10
 enabled = false
+
+[app_rules.boost]
+process_priority = "unchanged"
+disable_core_parking = false
+high_precision_timer = false
+qos_mode = "unchanged"
+affinity_policy = "unchanged"
+use_cpu_sets = false
+# custom_affinity_mask = 0x000000000000000F
