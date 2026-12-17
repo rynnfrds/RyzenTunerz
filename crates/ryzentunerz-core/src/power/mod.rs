@@ -12,6 +12,8 @@ mod win32;
 pub use win32::Win32PowerProvider;
 #[cfg(windows)]
 pub(crate) use win32::battery_rate_mw;
+#[cfg(windows)]
+pub(crate) use win32::restore_adaptive_indices;
 
 pub const BALANCED_PLAN: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
 pub const HIGH_PERFORMANCE_PLAN: &str = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";

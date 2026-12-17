@@ -1,12 +1,16 @@
 pub mod adaptive;
 pub mod backend;
 pub mod config;
+pub mod cooling;
 pub mod core;
+pub mod diagnostics;
 pub mod events;
 pub mod hardware;
+pub mod memory;
 pub mod monitoring;
 pub mod osd;
 pub mod power;
+pub mod process_opt;
 pub mod profiles;
 pub mod safety;
 pub mod tray;

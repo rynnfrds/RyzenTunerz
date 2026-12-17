@@ -72,6 +72,21 @@ impl OsdController {
         let _ = metrics;
     }
 
+    #[cfg(windows)]
+    pub(crate) fn frame_metrics(&self, pid: u32, exe: Option<&str>) -> Option<(f32, f32, f32)> {
+        if pid == 0 || pid == std::process::id() {
+            return None;
+        }
+        let capture = self
+            .etw
+            .as_ref()
+            .filter(|session| session.is_running())?
+            .capture();
+        capture.select_target(Some(pid), exe);
+        let stats = capture.stats()?;
+        Some((stats.fps, stats.frametime_ms, stats.low_1pct_fps))
+    }
+
     pub fn status(&self) -> OsdStatus {
         #[cfg(windows)]
         {

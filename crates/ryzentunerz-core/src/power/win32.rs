@@ -508,7 +508,17 @@ impl PowerProvider for Win32PowerProvider {
         if written.is_empty() {
             return Ok(entries);
         }
-        if let Err(err) = activate(&plan) {
+        let activate_result = active_plan().and_then(|active| {
+            if guid_text(&active) == guid_text(&plan) {
+                activate(&plan)
+            } else {
+                Err(PowerError::ProcessorUpdate(
+                    "power_plan".into(),
+                    "Active power plan changed during processor update".into(),
+                ))
+            }
+        });
+        if let Err(err) = activate_result {
             for (setting, requested, previous) in written {
                 let guid = setting.guid();
                 let rollback = unsafe { write(null_mut(), &plan, &PROCESSOR, &guid, previous) };
@@ -538,6 +548,52 @@ impl PowerProvider for Win32PowerProvider {
         }
         Ok(entries)
     }
+}
+
+/// Restore indices still owned by adaptive tuning, including on a plan that is no longer active.
+pub(crate) fn restore_adaptive_indices(
+    plan: &str,
+    ac: bool,
+    original: &AdvancedProcessorPowerRequest,
+    applied: &AdvancedProcessorPowerRequest,
+) -> Result<(), PowerError> {
+    let plan = parse_guid(plan)?;
+    let write = if ac {
+        PowerWriteACValueIndex
+    } else {
+        PowerWriteDCValueIndex
+    };
+    let entries = [
+        (
+            PERFEPP,
+            original.epp_percent.map(u32::from),
+            applied.epp_percent.map(u32::from),
+        ),
+        (
+            BOOST,
+            original.boost_mode.map(ProcessorBoostMode::to_index),
+            applied.boost_mode.map(ProcessorBoostMode::to_index),
+        ),
+    ];
+    let mut changed = false;
+    let mut failure = Ok(());
+    for (guid, original, applied) in entries {
+        if let (Some(original), Some(applied)) = (original, applied)
+            && original != applied
+            && read_index(&plan, ac, &guid) == Some(applied)
+        {
+            match check("Restore adaptive processor setting", unsafe {
+                write(null_mut(), &plan, &PROCESSOR, &guid, original)
+            }) {
+                Ok(()) => changed = true,
+                Err(err) => failure = Err(err),
+            }
+        }
+    }
+    if changed && guid_text(&active_plan()?) == guid_text(&plan) {
+        activate(&plan)?;
+    }
+    failure
 }
 
 #[cfg(test)]

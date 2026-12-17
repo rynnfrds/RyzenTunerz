@@ -4,20 +4,23 @@ pub mod ipc_server;
 use crate::{
     adaptive::AdaptiveEngine,
     backend::{self, HardwareBackend, MockHardwareBackend},
-    config,
+    config, cooling,
+    diagnostics::{DiagnosticsEngine, ForegroundCpuSampler},
     events::{self, SystemEvent},
-    hardware,
+    hardware, memory,
     monitoring::TelemetryCollector,
     osd::OsdController,
     power::{MockPowerProvider, PowerError, PowerProvider, Win32PowerProvider},
+    process_opt::BackgroundEfficiencyManager,
     profiles, safety,
     tray::{TrayCommand, TrayController, TrayHandle, TrayViewModel},
 };
 use ipc_server::{IpcEnvelope, IpcServerHandle, send_ipc_request, spawn_ipc_server};
 use ryzentunerz_common::{
     ActiveAppOverride, AdvancedProcessorPowerRequest, AppRule, ApplyParamStatus, Capabilities,
-    CoreStatusSnapshot, EventLogEntry, EventSeverity, HardwareInfo, IpcRequest, IpcResponse,
-    MOCK_PIPE_NAME, OemSnapshotSource, OsdConfig, OsdMetrics, PIPE_NAME, PowerState, Profile,
+    CoolingStatus, CoreStatusSnapshot, DiagnosticsSummary, EventLogEntry, EventSeverity,
+    HardwareInfo, IpcRequest, IpcResponse, MOCK_PIPE_NAME, MemoryBandwidthResult,
+    MemoryDiagnostics, OemSnapshotSource, OsdConfig, OsdMetrics, PIPE_NAME, PowerState, Profile,
     ProfileKind, RequestedVsActual, RunningAppInfo, RyzenTunerzConfig, SecurityStatus,
     TelemetrySnapshot, TuningParams, WindowsPowerConfig, shutdown_event_name,
 };
@@ -183,6 +186,13 @@ fn update_processor_capabilities(caps: &mut Capabilities, state: &PowerState) {
     caps.core_parking_policies = state.windows_capabilities.core_parking_policies;
 }
 
+fn applied_setting(entry: &ryzentunerz_common::ParamReadback) -> bool {
+    matches!(
+        entry.status,
+        ApplyParamStatus::Applied | ApplyParamStatus::ClampedByFirmware
+    )
+}
+
 fn verified_limits_from_report(report: &RequestedVsActual) -> Option<TuningParams> {
     use ryzentunerz_common::CpuPowerHint;
 
@@ -248,6 +258,27 @@ struct AppRuleTarget {
     full_path: String,
 }
 
+#[derive(Default)]
+struct AdaptivePowerChange {
+    plan: String,
+    ac: bool,
+    original: AdvancedProcessorPowerRequest,
+    applied: AdvancedProcessorPowerRequest,
+}
+
+fn adaptive_windows_state(power: &PowerState, ac: bool) -> AdvancedProcessorPowerRequest {
+    let (epp_percent, boost_mode) = if ac {
+        (power.ac_epp_percent, power.ac_boost_mode)
+    } else {
+        (power.dc_epp_percent, power.dc_boost_mode)
+    };
+    AdvancedProcessorPowerRequest {
+        epp_percent,
+        boost_mode,
+        ..Default::default()
+    }
+}
+
 pub struct CoreApp {
     is_mock: bool,
     persist_config: bool,
@@ -263,6 +294,14 @@ pub struct CoreApp {
     latest_telemetry: Option<TelemetrySnapshot>,
     telemetry_subscribed: bool,
     adaptive_engine: AdaptiveEngine,
+    adaptive_power_changes: Vec<AdaptivePowerChange>,
+    diagnostics_engine: DiagnosticsEngine,
+    foreground_cpu: ForegroundCpuSampler,
+    diagnostics: DiagnosticsSummary,
+    memory: MemoryDiagnostics,
+    cooling: CoolingStatus,
+    last_memory_benchmark: Option<MemoryBandwidthResult>,
+    background_efficiency: BackgroundEfficiencyManager,
     automation_ac_online: bool,
     low_battery_triggered: bool,
     active_app_override: Option<ActiveAppOverride>,
@@ -456,6 +495,22 @@ impl CoreApp {
         }
         config::normalize_config(&mut cfg);
 
+        let firmware = if is_mock {
+            Vec::new()
+        } else {
+            hardware::smbios::read()
+        };
+        let memory = if is_mock {
+            MemoryDiagnostics::default()
+        } else {
+            memory::inspect(
+                &firmware,
+                hardware.gpus.iter().any(|gpu| {
+                    !gpu.is_discrete && gpu.vendor == ryzentunerz_common::GpuVendor::Amd
+                }),
+            )
+        };
+        let cooling = cooling::inspect(&firmware);
         let mut app = Self {
             is_mock,
             persist_config,
@@ -472,6 +527,18 @@ impl CoreApp {
             latest_telemetry: None,
             telemetry_subscribed: false,
             adaptive_engine: AdaptiveEngine::new(),
+            adaptive_power_changes: Vec::new(),
+            diagnostics_engine: DiagnosticsEngine::default(),
+            foreground_cpu: ForegroundCpuSampler::default(),
+            diagnostics: DiagnosticsSummary::default(),
+            memory,
+            cooling,
+            last_memory_benchmark: None,
+            background_efficiency: if is_mock {
+                BackgroundEfficiencyManager::default()
+            } else {
+                BackgroundEfficiencyManager::win32()
+            },
             low_battery_triggered: false,
             active_app_override: None,
             app_boost: app_boost::AppBoost::default(),
@@ -578,6 +645,10 @@ impl CoreApp {
             requested_vs_actual: self.requested_vs_actual.clone(),
             adaptive_state: self.adaptive_engine.state(),
             telemetry: self.latest_telemetry.clone(),
+            diagnostics: self.diagnostics.clone(),
+            memory: self.memory.clone(),
+            cooling: self.cooling.clone(),
+            last_memory_benchmark: self.last_memory_benchmark.clone(),
             osd_status: self.osd.status(),
             config: self.config.clone(),
             recent_events: self.recent_events.iter().cloned().collect(),
@@ -684,7 +755,9 @@ impl CoreApp {
             battery_percent: self.power_state.battery_percent,
             foreground_pid: self.foreground_pid,
             foreground_exe: self.foreground_exe.clone(),
-            ..OsdMetrics::default()
+            fps: telemetry.fps,
+            frametime_ms: telemetry.frametime_ms,
+            low_1pct_fps: telemetry.low_1pct_fps,
         };
         self.osd.update(&metrics);
     }
@@ -747,8 +820,68 @@ impl CoreApp {
             };
             self.power_state.battery_rate_mw = snap.battery_rate_mw;
         }
+        if let Some(used) = snap.memory_used_mb {
+            self.memory.used_ram_mb = used;
+        }
+        if let Some(available) = snap.memory_available_mb {
+            self.memory.available_ram_mb = available;
+        }
+        if let Some(pressure) = snap.memory_pressure_percent {
+            self.memory.memory_pressure_percent = pressure;
+        }
+        if !self.is_mock {
+            let pid = events::foreground_pid();
+            if pid != self.foreground_pid {
+                self.foreground_pid = pid;
+                self.foreground_exe = pid.and_then(events::process_image).map(|(exe, _)| exe);
+            }
+        }
+        if let Some(pid) = self.foreground_pid
+            && let Some((fps, frame, low)) =
+                self.osd.frame_metrics(pid, self.foreground_exe.as_deref())
+        {
+            snap.fps.get_or_insert(fps);
+            snap.frametime_ms.get_or_insert(frame);
+            snap.low_1pct_fps.get_or_insert(low);
+        }
+        let foreground_cpu_percent = if self.is_mock {
+            None
+        } else {
+            self.foreground_cpu
+                .sample(self.foreground_pid, self.hardware.logical_cores)
+        };
+        let limit_context = self.thermal_limits();
+        self.diagnostics = self.diagnostics_engine.observe(
+            &snap,
+            &self.hardware,
+            &self.memory,
+            &OsdMetrics {
+                foreground_pid: self.foreground_pid,
+                foreground_exe: self.foreground_exe.clone(),
+                ..Default::default()
+            },
+            &limit_context,
+            foreground_cpu_percent,
+        );
         self.latest_telemetry = Some(snap.clone());
         snap
+    }
+
+    fn thermal_limits(&self) -> TuningParams {
+        let known = self.last_verified_limits.as_ref();
+        let oem = self.config.oem_snapshot.as_ref().map(|oem| &oem.tuning);
+        TuningParams {
+            tctl_temp_c: known
+                .and_then(|t| t.tctl_temp_c)
+                .or_else(|| oem.and_then(|t| t.tctl_temp_c)),
+            apu_skin_temp_c: known
+                .and_then(|t| t.apu_skin_temp_c)
+                .or_else(|| oem.and_then(|t| t.apu_skin_temp_c)),
+            dgpu_skin_temp_c: known
+                .and_then(|t| t.dgpu_skin_temp_c)
+                .or_else(|| oem.and_then(|t| t.dgpu_skin_temp_c)),
+            ..Default::default()
+        }
     }
 
     fn apply_windows_power_safe(
@@ -782,6 +915,7 @@ impl CoreApp {
         ac: bool,
         req: &AdvancedProcessorPowerRequest,
     ) -> (IpcResponse, bool) {
+        self.release_adaptive_power(None);
         let result = self.power.apply_advanced_processor_settings(ac, req);
         self.refresh_power_state();
         match result {
@@ -827,6 +961,7 @@ impl CoreApp {
             profile.kind == ProfileKind::OemDefault || self.power_state.ac_online,
         )
         .map_err(|err| err.to_string())?;
+        self.reset_adaptive();
         let mut report = safety::apply_safe_tuning(
             &mut *self.backend,
             &profile.id,
@@ -875,7 +1010,6 @@ impl CoreApp {
 
         if !is_app_override {
             self.config.active_profile_id = profile.id;
-            self.adaptive_engine.reset();
             self.save_config();
         }
         self.sync_tray();
@@ -884,6 +1018,8 @@ impl CoreApp {
 
     pub fn restore_oem_internal(&mut self) -> Result<RequestedVsActual, String> {
         self.release_app_boost();
+        self.release_background_efficiency();
+        self.reset_adaptive();
         let oem = self
             .config
             .oem_snapshot
@@ -905,7 +1041,6 @@ impl CoreApp {
         }
 
         self.active_app_override = None;
-        self.adaptive_engine.reset();
         self.config.adaptive.enabled = false;
         self.config.active_profile_id = "oem_default".into();
         self.last_verified_limits = verified_limits_from_report(&report);
@@ -1113,7 +1248,12 @@ impl CoreApp {
         let Some(target) = &self.app_rule_target else {
             return;
         };
-        let result = self.app_boost.apply(target.pid, &rule.boost);
+        let result = self.app_boost.apply_target(
+            target.pid,
+            Some(&target.exe_name),
+            &rule.boost,
+            self.hardware.topology.as_ref(),
+        );
         if let Some(active) = &mut self.active_app_override {
             active.boost_applied = result.changed;
         }
@@ -1151,11 +1291,32 @@ impl CoreApp {
         self.active_app_override.take()
     }
 
+    fn sync_background_efficiency(&mut self, foreground: Option<u32>) {
+        if !self.is_mock {
+            let warnings = self
+                .background_efficiency
+                .reconcile(&self.config.background_efficiency, foreground);
+            for warning in warnings {
+                self.push_event(EventSeverity::Warning, "background_efficiency", warning);
+            }
+        }
+    }
+
+    fn release_background_efficiency(&mut self) {
+        for warning in self.background_efficiency.release() {
+            self.push_event(EventSeverity::Warning, "background_efficiency", warning);
+        }
+    }
+
     pub fn handle_foreground_app_changed(&mut self, pid: u32, exe_name: &str, full_path: &str) {
         let same_pid = self
             .app_rule_target
             .as_ref()
             .is_some_and(|target| target.pid == pid);
+        if !same_pid {
+            self.release_app_boost();
+        }
+        self.sync_background_efficiency((pid != 0).then_some(pid));
         self.app_rule_target = (pid != 0 && pid != std::process::id()).then(|| AppRuleTarget {
             pid,
             exe_name: exe_name.to_string(),
@@ -1307,9 +1468,87 @@ impl CoreApp {
         true
     }
 
+    fn release_adaptive_power(&mut self, keep: Option<(&str, bool)>) {
+        let mut pending = Vec::new();
+        let mut restored = false;
+        for change in std::mem::take(&mut self.adaptive_power_changes) {
+            if keep.is_some_and(|(plan, ac)| change.plan == plan && change.ac == ac) {
+                pending.push(change);
+                continue;
+            }
+            match crate::power::restore_adaptive_indices(
+                &change.plan,
+                change.ac,
+                &change.original,
+                &change.applied,
+            ) {
+                Ok(()) => restored = true,
+                Err(err) => {
+                    self.push_event(
+                        EventSeverity::Warning,
+                        "adaptive",
+                        format!("Restoring adaptive Windows policy failed: {err}"),
+                    );
+                    pending.push(change);
+                }
+            }
+        }
+        self.adaptive_power_changes = pending;
+        if restored {
+            self.refresh_power_state();
+        }
+    }
+
+    fn reset_adaptive(&mut self) {
+        self.release_adaptive_power(None);
+        self.adaptive_engine.reset();
+    }
+
+    fn record_adaptive_power(
+        &mut self,
+        plan: String,
+        ac: bool,
+        previous: AdvancedProcessorPowerRequest,
+        applied: &AdvancedProcessorPowerRequest,
+    ) {
+        if self.is_mock || *applied == AdvancedProcessorPowerRequest::default() {
+            return;
+        }
+        if !self
+            .adaptive_power_changes
+            .iter()
+            .any(|change| change.plan == plan && change.ac == ac)
+        {
+            self.adaptive_power_changes.push(AdaptivePowerChange {
+                plan: plan.clone(),
+                ac,
+                ..Default::default()
+            });
+        }
+        let Some(change) = self
+            .adaptive_power_changes
+            .iter_mut()
+            .find(|change| change.plan == plan && change.ac == ac)
+        else {
+            return;
+        };
+        if applied.epp_percent.is_some() {
+            if change.applied.epp_percent != previous.epp_percent {
+                change.original.epp_percent = previous.epp_percent;
+            }
+            change.applied.epp_percent = applied.epp_percent;
+        }
+        if applied.boost_mode.is_some() {
+            if change.applied.boost_mode != previous.boost_mode {
+                change.original.boost_mode = previous.boost_mode;
+            }
+            change.applied.boost_mode = applied.boost_mode;
+        }
+    }
+
     pub fn run_adaptive_step(&mut self, now_ms: u64) -> bool {
         if !self.config.adaptive.enabled {
-            self.adaptive_engine.reset();
+            self.reset_adaptive();
             return false;
         }
         let telemetry = self.refresh_telemetry();
@@ -1339,7 +1578,9 @@ impl CoreApp {
                     .conservative_baseline_mw(&self.hardware.brand_name)
             });
 
-        let Some(proposal) = self.adaptive_engine.propose(
+        self.adaptive_engine
+            .set_context(self.foreground_pid, self.thermal_limits());
+        let proposal = self.adaptive_engine.propose(
             &self.config.adaptive,
             &telemetry,
             &self.power_state,
@@ -1347,80 +1588,145 @@ impl CoreApp {
             baseline_stapm,
             actual_stapm_mw,
             now_ms,
-        ) else {
+        );
+        let adaptive = self.adaptive_engine.state();
+        let plan = self.power_state.active_plan_guid.clone();
+        let ac = self.power_state.ac_online;
+        if adaptive.igpu_power_headroom_active {
+            self.release_adaptive_power(Some((&plan, ac)));
+        } else if !matches!(
+            adaptive.workload,
+            ryzentunerz_common::WorkloadClass::ThermalConstrained
+                | ryzentunerz_common::WorkloadClass::PowerConstrained
+        ) && adaptive.cooldown_remaining_ms == 0
+        {
+            self.release_adaptive_power(None);
+        }
+        let Some(mut proposal) = proposal else {
             return false;
         };
 
-        let target_params = TuningParams {
-            stapm_limit_mw: Some(proposal.target_stapm_mw),
-            ..Default::default()
-        };
-        match safety::apply_safe_tuning(
-            &mut *self.backend,
-            &effective_id,
-            &target_params,
-            &self.hardware,
-            &self.capabilities,
-            &self.config.consent,
-        ) {
-            Ok(report) => {
-                let entry = report.entries.iter().find(|e| e.name == "stapm_limit_mw");
-                let succeeded = entry.is_some_and(|e| {
-                    matches!(
-                        e.status,
-                        ApplyParamStatus::Applied | ApplyParamStatus::ClampedByFirmware
-                    )
-                });
-                let applied_mw = entry
-                    .and_then(|e| e.actual)
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                    .map(|v| v.round() as u32);
-                self.adaptive_engine.record_outcome(
-                    now_ms,
-                    applied_mw,
-                    proposal.clone(),
-                    succeeded,
-                );
-                self.requested_vs_actual = Some(report);
-
-                if succeeded {
-                    if let (Some(verified), Some(mw)) = (&mut self.last_verified_limits, applied_mw)
-                    {
-                        verified.stapm_limit_mw = Some(mw);
+        let mut applied_mw = None;
+        let mut succeeded = false;
+        if let Some(stapm_mw) = proposal.stapm_mw {
+            let params = TuningParams {
+                stapm_limit_mw: Some(stapm_mw),
+                ..Default::default()
+            };
+            match safety::apply_safe_tuning(
+                &mut *self.backend,
+                &effective_id,
+                &params,
+                &self.hardware,
+                &self.capabilities,
+                &self.config.consent,
+            ) {
+                Ok(report) => {
+                    let entry = report.entries.iter().find(|e| e.name == "stapm_limit_mw");
+                    if entry.is_some_and(applied_setting) {
+                        applied_mw = entry
+                            .and_then(|e| e.actual)
+                            .map(|value| value.round() as u32);
+                        if let (Some(verified), Some(mw)) =
+                            (&mut self.last_verified_limits, applied_mw)
+                        {
+                            verified.stapm_limit_mw = Some(mw);
+                        }
+                        succeeded = true;
+                    } else {
+                        self.push_event(
+                            EventSeverity::Warning,
+                            "adaptive",
+                            format!("Adaptive STAPM {stapm_mw} mW was rejected or unavailable."),
+                        );
+                        proposal.stapm_mw = None;
                     }
-                    self.push_event(
-                        EventSeverity::Info,
-                        "adaptive",
-                        format!(
-                            "{} STAPM to {} mW ({})",
-                            proposal.action,
-                            applied_mw.unwrap_or(proposal.target_stapm_mw),
-                            proposal.reason
-                        ),
-                    );
-                } else {
+                    self.requested_vs_actual = Some(report);
+                }
+                Err(err) => {
                     self.push_event(
                         EventSeverity::Warning,
                         "adaptive",
-                        format!(
-                            "Adaptive STAPM {} mW rejected/unavailable (actual {:?} mW)",
-                            proposal.target_stapm_mw, applied_mw
-                        ),
+                        format!("Adaptive tuning skipped: {err}"),
                     );
+                    proposal.stapm_mw = None;
                 }
-                succeeded
-            }
-            Err(err) => {
-                self.adaptive_engine
-                    .record_outcome(now_ms, actual_stapm_mw, proposal, false);
-                self.push_event(
-                    EventSeverity::Warning,
-                    "adaptive",
-                    format!("Adaptive tuning skipped: {err}"),
-                );
-                false
             }
         }
+
+        if proposal.windows != AdvancedProcessorPowerRequest::default()
+            && self.power_state.active_plan_guid == plan
+            && self.power_state.ac_online == ac
+        {
+            let previous = adaptive_windows_state(&self.power_state, ac);
+            let result = self
+                .power
+                .apply_advanced_processor_settings(ac, &proposal.windows);
+            self.refresh_power_state();
+            match result {
+                Ok(entries) => {
+                    let actual = adaptive_windows_state(&self.power_state, ac);
+                    proposal.windows.epp_percent = proposal.windows.epp_percent.filter(|value| {
+                        Some(*value) != previous.epp_percent
+                            && (Some(*value) == actual.epp_percent
+                                || entries.iter().any(|entry| {
+                                    entry.name.ends_with(" PERFEPP")
+                                        && applied_setting(entry)
+                                        && entry.actual == Some(f64::from(*value))
+                                }))
+                    });
+                    proposal.windows.boost_mode = proposal.windows.boost_mode.filter(|value| {
+                        Some(*value) != previous.boost_mode
+                            && (Some(*value) == actual.boost_mode
+                                || entries.iter().any(|entry| {
+                                    entry.name.ends_with(" PERFBOOSTMODE")
+                                        && applied_setting(entry)
+                                        && entry.actual == Some(f64::from(value.to_index()))
+                                }))
+                    });
+                    self.record_adaptive_power(plan, ac, previous, &proposal.windows);
+                    succeeded |= proposal.windows != AdvancedProcessorPowerRequest::default();
+                    for entry in entries.iter().filter(|entry| !applied_setting(entry)) {
+                        self.push_event(
+                            EventSeverity::Warning,
+                            "adaptive",
+                            format!(
+                                "Adaptive Windows setting {}: {}",
+                                entry.name,
+                                entry
+                                    .detail
+                                    .as_deref()
+                                    .unwrap_or(entry.status.display_label())
+                            ),
+                        );
+                    }
+                }
+                Err(err) => {
+                    proposal.windows = AdvancedProcessorPowerRequest::default();
+                    self.push_event(
+                        EventSeverity::Warning,
+                        "adaptive",
+                        format!("Adaptive Windows power policy failed: {err}"),
+                    );
+                }
+            }
+        } else {
+            proposal.windows = AdvancedProcessorPowerRequest::default();
+        }
+        if succeeded {
+            self.push_event(
+                EventSeverity::Info,
+                "adaptive",
+                format!("{}: {}", proposal.action, proposal.reason),
+            );
+        }
+        self.adaptive_engine.record_outcome(
+            now_ms,
+            applied_mw.or(actual_stapm_mw),
+            proposal,
+            succeeded,
+        );
+        succeeded
     }
 
     pub fn adaptive_interval_ms(&self) -> u64 {
@@ -1465,7 +1771,7 @@ impl CoreApp {
             TrayCommand::ToggleAdaptive => {
                 self.config.adaptive.enabled = !self.config.adaptive.enabled;
                 if !self.config.adaptive.enabled {
-                    self.adaptive_engine.reset();
+                    self.reset_adaptive();
                 }
                 let state = if self.config.adaptive.enabled {
                     "Enabled"
@@ -1623,7 +1929,8 @@ impl CoreApp {
         }
         self.low_battery_triggered = false;
         self.take_app_override();
-        self.adaptive_engine.reset();
+        self.sync_background_efficiency(self.foreground_pid);
+        self.reset_adaptive();
         self.last_applied_source = None;
         self.last_verified_limits = None;
         self.requested_vs_actual = None;
@@ -1868,9 +2175,27 @@ impl CoreApp {
             IpcRequest::SetAdvancedProcessorPower { ac, settings } => {
                 self.set_processor_power(ac, &settings)
             }
-            IpcRequest::SetBackgroundEfficiencyConfig { .. }
-            | IpcRequest::RunMemoryBenchmark
-            | IpcRequest::SetAdlx3DSettings { .. }
+            IpcRequest::SetBackgroundEfficiencyConfig { mut config } => {
+                crate::process_opt::normalize(&mut config);
+                self.config.background_efficiency = config;
+                self.sync_background_efficiency(self.foreground_pid);
+                self.save_config();
+                (IpcResponse::Status(Box::new(self.status_snapshot())), false)
+            }
+            IpcRequest::RunMemoryBenchmark => match memory::run_memory_bandwidth_benchmark() {
+                Ok(result) => {
+                    self.last_memory_benchmark = Some(result);
+                    (IpcResponse::Status(Box::new(self.status_snapshot())), false)
+                }
+                Err(message) => (
+                    IpcResponse::Error {
+                        code: "memory_benchmark_failed".into(),
+                        message,
+                    },
+                    false,
+                ),
+            },
+            IpcRequest::SetAdlx3DSettings { .. }
             | IpcRequest::StartBenchmark { .. }
             | IpcRequest::CancelBenchmark
             | IpcRequest::DeleteBenchmark { .. }
@@ -1888,8 +2213,8 @@ impl CoreApp {
             IpcRequest::SetAdaptiveConfig { config } => {
                 self.config.adaptive = config;
                 config::normalize_config(&mut self.config);
+                self.reset_adaptive();
                 if !self.config.adaptive.enabled {
-                    self.adaptive_engine.reset();
                     self.push_event(
                         EventSeverity::Info,
                         "adaptive",
@@ -2299,6 +2624,7 @@ fn run_daemon_with_options(
     });
 
     app.evaluate_power_automation();
+    app.sync_background_efficiency(events::foreground_pid());
     app.set_osd_window_allowed(true);
     if open_ui {
         app.launch_ui_process();
@@ -2403,6 +2729,8 @@ fn run_daemon_with_options(
     }
 
     app.release_app_boost();
+    app.release_background_efficiency();
+    app.reset_adaptive();
     unsafe { SetEvent(shutdown_event.0) };
     app.shutdown_osd();
     ipc_server.shutdown();
@@ -2456,6 +2784,31 @@ pub fn run_smoke_test() -> Result<(), CoreError> {
             p.battery_percent
         );
     }
+
+    let firmware = hardware::smbios::read();
+    let memory = memory::inspect(
+        &firmware,
+        real_hw
+            .gpus
+            .iter()
+            .any(|gpu| !gpu.is_discrete && gpu.vendor == ryzentunerz_common::GpuVendor::Amd),
+    );
+    let cooling = cooling::inspect(&firmware);
+    println!(
+        "Memory         : {} MiB installed, {} MiB usable, {}, {:?} MT/s, {:?} reported data bits",
+        memory.installed_ram_mb,
+        memory.usable_ram_mb,
+        memory.technology,
+        memory.configured_speed_mts,
+        memory.aggregate_bus_width_bits
+    );
+    if let Some(chassis) = cooling.chassis {
+        println!(
+            "Chassis        : {} {} (BIOS {})",
+            chassis.manufacturer, chassis.model, chassis.bios_version
+        );
+    }
+    println!("Cooling        : {}", cooling.explanation);
 
     let smoke_cfg = env::temp_dir().join(format!("ryzentunerz-smoke-{}.toml", std::process::id()));
     let mut app = CoreApp::new(true, Some(&smoke_cfg))?;

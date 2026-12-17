@@ -8,6 +8,8 @@ struct State {
     foreground: Option<u32>,
     priority: Option<(u32, AppProcessPriority)>,
     timer_calls: Vec<bool>,
+    qos: ryzentunerz_common::ProcessQosMode,
+    affinity: Option<u64>,
     active_plan: u128,
     parking: [u32; 2],
     activations: usize,
@@ -28,6 +30,8 @@ impl Fake {
             foreground: Some(GAME_PID),
             priority: None,
             timer_calls: Vec::new(),
+            qos: ryzentunerz_common::ProcessQosMode::Unchanged,
+            affinity: None,
             active_plan: 1,
             parking: [20, 35],
             activations: 0,
@@ -39,6 +43,7 @@ impl Fake {
         let boost = AppBoost {
             platform: Some(Box::new(fake.clone())),
             priority: None,
+            process_policy: None,
             timer: false,
             parking: None,
         };
@@ -66,6 +71,24 @@ impl Platform for Fake {
             state.lock().unwrap().priority = original;
             Ok(())
         }))
+    }
+
+    fn process_policy(
+        &mut self,
+        _pid: u32,
+        _exe: Option<&str>,
+        options: &AppBoostOptions,
+        topology: Option<&CpuTopologyInfo>,
+    ) -> (Option<Box<dyn ProcessChange>>, Vec<String>) {
+        let mut state = self.0.lock().unwrap();
+        let change = FakeProcessChange {
+            state: self.clone(),
+            qos: state.qos,
+            affinity: state.affinity,
+        };
+        state.qos = options.qos_mode;
+        state.affinity = process_opt::affinity_mask(options, topology, 0, 0xff);
+        (Some(Box::new(change)), Vec::new())
     }
 
     fn set_timer(&mut self, enabled: bool) -> Result<(), String> {
@@ -311,4 +334,58 @@ fn core_releases_boost_on_update_delete_oem_restore_and_drop() {
         fake.0.lock().unwrap().timer_calls,
         [true, false, true, false, true, false, true, false]
     );
+}
+
+struct FakeProcessChange {
+    state: Fake,
+    qos: ryzentunerz_common::ProcessQosMode,
+    affinity: Option<u64>,
+}
+
+impl ProcessChange for FakeProcessChange {
+    fn alive(&self) -> bool {
+        true
+    }
+
+    fn restore(&mut self) -> Vec<String> {
+        let mut state = self.state.0.lock().unwrap();
+        state.qos = self.qos;
+        state.affinity = self.affinity;
+        Vec::new()
+    }
+}
+
+#[test]
+fn foreground_qos_and_physical_affinity_restore_on_release() {
+    use ryzentunerz_common::{CpuAffinityPolicy, ProcessQosMode};
+    let (fake, mut boost) = Fake::new();
+    let options = AppBoostOptions {
+        qos_mode: ProcessQosMode::HighQos,
+        affinity_policy: CpuAffinityPolicy::PreferPhysicalCores,
+        use_cpu_sets: true,
+        ..Default::default()
+    };
+    let topology = CpuTopologyInfo {
+        primary_core_logical_ids: vec![0, 2, 4, 6],
+        ..Default::default()
+    };
+    assert!(
+        !boost
+            .apply_target(GAME_PID, Some("dwm.exe"), &options, Some(&topology))
+            .changed
+    );
+    assert!(
+        boost
+            .apply_target(GAME_PID, Some("game.exe"), &options, Some(&topology))
+            .changed
+    );
+    {
+        let state = fake.0.lock().unwrap();
+        assert_eq!(state.qos, ProcessQosMode::HighQos);
+        assert_eq!(state.affinity, Some(0b01010101));
+    }
+    assert!(boost.release().warnings.is_empty());
+    let state = fake.0.lock().unwrap();
+    assert_eq!(state.qos, ProcessQosMode::Unchanged);
+    assert_eq!(state.affinity, None);
 }

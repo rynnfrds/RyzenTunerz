@@ -180,6 +180,7 @@ pub fn normalize_config(config: &mut RyzenTunerzConfig) {
         config.active_profile_id = "oem_default".into();
     }
     normalize_adaptive(&mut config.adaptive);
+    crate::process_opt::normalize(&mut config.background_efficiency);
     config.osd.opacity_percent = config.osd.opacity_percent.min(100);
     config.osd.font_size = config.osd.font_size.clamp(10, 20);
     config.osd.refresh_ms = config.osd.refresh_ms.clamp(250, 5000);
@@ -221,6 +222,8 @@ pub(crate) fn normalize_adaptive(c: &mut AdaptiveConfig) {
     c.max_stapm_mw = c.max_stapm_mw.clamp(MIN_POWER_LIMIT_MW, 120_000);
     c.min_stapm_mw = c.min_stapm_mw.clamp(MIN_POWER_LIMIT_MW, c.max_stapm_mw);
     c.step_mw = c.step_mw.clamp(1, 10_000);
+    c.ema_alpha = finite(c.ema_alpha, defaults.ema_alpha).clamp(0.01, 1.);
+    c.observation_window_samples = c.observation_window_samples.clamp(1, 120);
 }
 
 #[cfg(test)]

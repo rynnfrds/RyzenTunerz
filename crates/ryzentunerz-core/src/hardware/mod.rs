@@ -624,3 +624,4 @@ mod tests {
         );
     }
 }
+pub(crate) mod smbios;
