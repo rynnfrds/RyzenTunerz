@@ -1,4 +1,5 @@
-use ryzentunerz_common::{AppBoostOptions, AppProcessPriority};
+use crate::process_opt::{self, ProcessChange};
+use ryzentunerz_common::{AppBoostOptions, AppProcessPriority, CpuTopologyInfo};
 
 #[cfg(test)]
 mod tests;
@@ -18,6 +19,13 @@ trait Platform: Send {
         pid: u32,
         priority: AppProcessPriority,
     ) -> Result<RestorePriority, String>;
+    fn process_policy(
+        &mut self,
+        pid: u32,
+        exe: Option<&str>,
+        options: &AppBoostOptions,
+        topology: Option<&CpuTopologyInfo>,
+    ) -> (Option<Box<dyn ProcessChange>>, Vec<String>);
     fn set_timer(&mut self, enabled: bool) -> Result<(), String>;
     fn active_plan(&mut self) -> Result<u128, String>;
     fn read_parking(&mut self, plan: u128, source: PowerSource) -> Result<u32, String>;
@@ -108,6 +116,7 @@ fn record<T>(operation: Result<T, String>, result: &mut BoostResult) -> Option<T
 pub(super) struct AppBoost {
     platform: Option<Box<dyn Platform>>,
     priority: Option<RestorePriority>,
+    process_policy: Option<Box<dyn ProcessChange>>,
     timer: bool,
     parking: Option<Parking>,
 }
@@ -118,18 +127,36 @@ impl AppBoost {
         Self {
             platform: Some(Box::new(win32::Win32)),
             priority: None,
+            process_policy: None,
             timer: false,
             parking: None,
         }
     }
 
     fn active(&self) -> bool {
-        self.priority.is_some() || self.timer || self.parking.is_some()
+        self.priority.is_some()
+            || self.process_policy.is_some()
+            || self.timer
+            || self.parking.is_some()
     }
 
+    #[cfg(test)]
     pub(super) fn apply(&mut self, pid: u32, options: &AppBoostOptions) -> BoostResult {
+        self.apply_target(pid, None, options, None)
+    }
+
+    pub(super) fn apply_target(
+        &mut self,
+        pid: u32,
+        exe: Option<&str>,
+        options: &AppBoostOptions,
+        topology: Option<&CpuTopologyInfo>,
+    ) -> BoostResult {
         let mut result = BoostResult::default();
-        if self.active() || pid == 0 || pid == std::process::id() || !options.any_enabled() {
+        if self.active()
+            || process_opt::protected(pid, exe.unwrap_or_default())
+            || !(options.any_enabled() || process_opt::wants_process_policy(options))
+        {
             return result;
         }
         let Some(platform) = self.platform.as_deref_mut() else {
@@ -144,6 +171,12 @@ impl AppBoost {
                 &mut result,
             );
         }
+        if process_opt::wants_process_policy(options) {
+            let (change, warnings) = platform.process_policy(pid, exe, options, topology);
+            self.process_policy = change;
+            result.warnings.extend(warnings);
+        }
+        // timeBeginPeriod requests a resolution for the daemon on Windows 11.
         if options.high_precision_timer {
             self.timer = record(platform.set_timer(true), &mut result).is_some();
         }
@@ -159,6 +192,9 @@ impl AppBoost {
             changed: self.active(),
             ..BoostResult::default()
         };
+        if let Some(mut change) = self.process_policy.take() {
+            result.warnings.extend(change.restore());
+        }
         if let Some(restore) = self.priority.take() {
             record(restore(), &mut result);
         }
@@ -186,7 +222,7 @@ mod win32 {
     use std::{io, ptr::null_mut};
     use windows_sys::{
         Win32::{
-            Foundation::{CloseHandle, HANDLE, LocalFree, STILL_ACTIVE},
+            Foundation::{LocalFree, STILL_ACTIVE},
             Media::{timeBeginPeriod, timeEndPeriod},
             System::{
                 Power::{
@@ -195,8 +231,7 @@ mod win32 {
                 },
                 Threading::{
                     ABOVE_NORMAL_PRIORITY_CLASS, GetExitCodeProcess, GetPriorityClass,
-                    HIGH_PRIORITY_CLASS, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-                    PROCESS_SET_INFORMATION, SetPriorityClass,
+                    HIGH_PRIORITY_CLASS, PROCESS_SET_INFORMATION, SetPriorityClass,
                 },
             },
         },
@@ -208,14 +243,13 @@ mod win32 {
 
     pub(super) struct Win32;
 
-    struct Process(HANDLE);
-
-    // An owned Win32 process handle can be used and closed on another thread.
-    unsafe impl Send for Process {}
+    struct Process {
+        handle: process_opt::win32::Handle,
+    }
 
     impl Process {
         fn set_priority(&self, class: u32) -> Result<(), String> {
-            if unsafe { SetPriorityClass(self.0, class) } == 0 {
+            if unsafe { SetPriorityClass(self.handle.0, class) } == 0 {
                 return Err(last_error("SetPriorityClass"));
             }
             Ok(())
@@ -223,18 +257,12 @@ mod win32 {
 
         fn restore_priority(&self, class: u32) -> Result<(), String> {
             let mut exit_code = 0;
-            if unsafe { GetExitCodeProcess(self.0, &mut exit_code) } != 0
+            if unsafe { GetExitCodeProcess(self.handle.0, &mut exit_code) } != 0
                 && exit_code != STILL_ACTIVE as u32
             {
                 return Ok(());
             }
             self.set_priority(class)
-        }
-    }
-
-    impl Drop for Process {
-        fn drop(&mut self) {
-            unsafe { CloseHandle(self.0) };
         }
     }
 
@@ -264,24 +292,15 @@ mod win32 {
                 AppProcessPriority::High => HIGH_PRIORITY_CLASS,
                 AppProcessPriority::Unchanged => unreachable!("priority boost is disabled"),
             };
-            let handle = unsafe {
-                OpenProcess(
-                    PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
-                    0,
-                    pid,
-                )
-            };
-            if handle.is_null() {
-                return Err(last_error("OpenProcess"));
-            }
-            let process = Process(handle);
-            let original = unsafe { GetPriorityClass(handle) };
+            let handle = process_opt::win32::open_target(pid, None, true, PROCESS_SET_INFORMATION)?;
+            let process = Process { handle };
+            let original = unsafe { GetPriorityClass(process.handle.0) };
             if original == 0 {
                 return Err(last_error("GetPriorityClass"));
             }
             // Some Windows jobs silently ignore SetPriorityClass. Verify the applied class.
             process.set_priority(class)?;
-            let actual = unsafe { GetPriorityClass(handle) };
+            let actual = unsafe { GetPriorityClass(process.handle.0) };
             if actual != class {
                 let mut warning = if actual == 0 {
                     last_error("GetPriorityClass")
@@ -296,6 +315,16 @@ mod win32 {
                 return Err(warning);
             }
             Ok(Box::new(move || process.restore_priority(original)))
+        }
+
+        fn process_policy(
+            &mut self,
+            pid: u32,
+            exe: Option<&str>,
+            options: &AppBoostOptions,
+            topology: Option<&CpuTopologyInfo>,
+        ) -> (Option<Box<dyn ProcessChange>>, Vec<String>) {
+            process_opt::win32::foreground_policy(pid, exe, options, topology)
         }
 
         fn set_timer(&mut self, enabled: bool) -> Result<(), String> {
