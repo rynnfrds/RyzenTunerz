@@ -436,3 +436,147 @@ fn rule_editor_boost_controls_fit_at_920_pixels() {
         }
     }
 }
+
+#[test]
+fn autotune_renders_pending_running_and_evaluated_candidates() {
+    let ctx = egui::Context::default();
+    let mut snapshot = demo();
+    snapshot.autotune.phase = BenchmarkPhase::Running;
+    snapshot.autotune.current_step = 2;
+    snapshot.autotune.candidates = vec![
+        AutoTuneCandidateResult {
+            name: "Active candidate".into(),
+            ..Default::default()
+        },
+        AutoTuneCandidateResult {
+            name: "Future candidate".into(),
+            ..Default::default()
+        },
+        AutoTuneCandidateResult {
+            name: "Evaluated candidate".into(),
+            metrics: Some(BenchmarkMetrics::default()),
+            score: 42.5,
+            delta_vs_baseline_pct: 3.5,
+            accepted: true,
+            ..Default::default()
+        },
+        AutoTuneCandidateResult {
+            name: "Failed candidate".into(),
+            rejection_reason: Some("Capture failed".into()),
+            ..Default::default()
+        },
+    ];
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        Workspace::default().autotune(ui, &snapshot);
+    });
+    output.textures_delta.clear();
+    let text: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(t) => Some(t.galley.text()),
+            _ => None,
+        })
+        .collect();
+    for expected in [
+        "Running",
+        "Pending",
+        "42.50",
+        "+3.5%",
+        "Accepted",
+        "Capture failed",
+    ] {
+        assert!(text.contains(&expected), "{text:?}");
+    }
+    assert_eq!(text.iter().filter(|&&value| value == "-").count(), 4);
+    assert!(!text.contains(&"Rejected"));
+}
+
+#[test]
+fn power_only_autotune_requires_capture_and_windows_controls() {
+    let mut snapshot = demo();
+    snapshot.is_mock = false;
+    snapshot.backend.kind = BackendKind::PowerOnly;
+    snapshot.backend.available = true;
+    snapshot.capabilities = Capabilities::default();
+    snapshot.power.windows_capabilities = WindowsPowerCapabilities::default();
+    assert!(!autotune::autotune_available(&snapshot));
+    snapshot.capabilities.etw_capture_available = true;
+    assert!(!autotune::autotune_available(&snapshot));
+    snapshot.power.windows_capabilities.epp = true;
+    assert!(autotune::autotune_available(&snapshot));
+    snapshot.power.windows_capabilities.epp = false;
+    snapshot.power.windows_capabilities.boost_mode = true;
+    snapshot.backend.available = false;
+    assert!(autotune::autotune_available(&snapshot));
+    snapshot.capabilities.etw_capture_available = false;
+    assert!(!autotune::autotune_available(&snapshot));
+    snapshot.capabilities.presentmon_available = true;
+    assert!(autotune::autotune_available(&snapshot));
+}
+
+#[test]
+fn frametime_ceiling_preserves_headroom_and_spikes() {
+    use super::benchmarks::frametime_ceiling;
+    assert_eq!(frametime_ceiling(&[]), 25.0);
+    assert_eq!(
+        frametime_ceiling(&[7.0, 16.7, 20.0, f32::NAN, f32::INFINITY]),
+        25.0
+    );
+    assert_eq!(frametime_ceiling(&[16.7, 80.0]), 92.0);
+    assert_eq!(frametime_ceiling(&[16.7, 240.0]), 250.0);
+    assert_eq!(frametime_ceiling(&[16.7, 300.0]), 300.0);
+}
+
+#[test]
+fn gpu_tuning_reset_discards_draft_without_dispatch_and_shows_temperature_units() {
+    let ctx = egui::Context::default();
+    let mut snapshot = demo();
+    snapshot.adlx.gpu.as_mut().unwrap().hotspot_temp_c = Some(69.0);
+    let mut screen = Workspace {
+        gpu_settings: Some(Adlx3DSettings {
+            anti_lag: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        screen.gpu_tuning(ui, &snapshot);
+    });
+    output.textures_delta.clear();
+    let text: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(t) => Some(t),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        text.iter()
+            .filter(|t| t.galley.text().ends_with("°C"))
+            .count()
+            >= 2
+    );
+    let reset = text.iter().find(|t| t.galley.text() == "Reset").unwrap();
+    let pos = reset.pos + reset.galley.size() * 0.5;
+    for pressed in [true, false] {
+        let input = egui::RawInput {
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| screen.gpu_tuning(ui, &snapshot))
+            .textures_delta
+            .clear();
+    }
+    assert_eq!(screen.gpu_settings, Some(Adlx3DSettings::default()));
+    assert!(screen.request.is_none());
+}

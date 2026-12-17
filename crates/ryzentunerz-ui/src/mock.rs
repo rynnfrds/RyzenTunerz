@@ -148,6 +148,7 @@ impl Default for MockUiBackend {
                 adlx: AdlxStatus {
                     available: true,
                     initialized: true,
+                    dll_path: Some(r"C:\Windows\System32mdadlx64.dll".into()),
                     capabilities: AdlxCapabilities {
                         gpu_metrics: true,
                         gpu_usage: true,
@@ -405,7 +406,7 @@ impl MockUiBackend {
             s.benchmark.live_fps = Some(64.0);
             if elapsed >= config.duration_s as f32 {
                 let id = format!("demo-{started}");
-                let record = mock_record(
+                let mut record = mock_record(
                     s,
                     &id,
                     "Demo capture",
@@ -414,6 +415,7 @@ impl MockUiBackend {
                     64.0,
                     false,
                 );
+                record.metadata.notes.clone_from(&config.notes);
                 s.benchmark_history.insert(0, record);
                 s.benchmark.phase = BenchmarkPhase::Completed;
                 s.benchmark.status_message = "Simulated capture complete".into();
@@ -855,6 +857,11 @@ impl MockUiBackend {
                     total_steps: 2,
                     current_candidate_name: "Baseline".into(),
                     status_message: "Simulating AutoTune".into(),
+                    candidates: vec![AutoTuneCandidateResult {
+                        index: 1,
+                        name: "Balanced candidate".into(),
+                        ..Default::default()
+                    }],
                     ..Default::default()
                 };
                 "Simulated AutoTune started"

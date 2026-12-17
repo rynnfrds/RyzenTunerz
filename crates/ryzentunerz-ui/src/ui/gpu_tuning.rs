@@ -1,5 +1,16 @@
 use super::*;
 
+pub(super) fn adlx_dll_path(ui: &mut Ui, adlx: &AdlxStatus) {
+    if adlx.initialized
+        && let Some(path) = &adlx.dll_path
+    {
+        ui.add(
+            egui::Label::new(RichText::new(format!("ADLX DLL / {path}")).monospace()).truncate(),
+        )
+        .on_hover_text(path);
+    }
+}
+
 impl Workspace {
     pub(super) fn gpu_tuning(&mut self, ui: &mut Ui, s: &CoreStatusSnapshot) {
         let adlx = &s.adlx;
@@ -16,6 +27,7 @@ impl Workspace {
                     "Unavailable"
                 }
             ));
+            adlx_dll_path(ui, adlx);
             if let Some(error) = &adlx.error {
                 ui.colored_label(colors(ui).warning, error);
             }
@@ -36,9 +48,9 @@ impl Workspace {
                     "GPU temperature",
                     gpu.and_then(|g| g.temp_c)
                         .or(telemetry.and_then(|t| t.igpu_temp_c.or(t.dgpu_temp_c))),
-                    "C",
+                    "°C",
                 ),
-                ("Hotspot", gpu.and_then(|g| g.hotspot_temp_c), "C"),
+                ("Hotspot", gpu.and_then(|g| g.hotspot_temp_c), "°C"),
                 (
                     "GPU usage",
                     gpu.and_then(|g| g.usage_percent)
@@ -206,14 +218,20 @@ impl Workspace {
                     "Chill minimum FPS must be at or below its maximum.",
                 );
             }
-            let request = settings.clone();
-            if ui
-                .add_enabled(
-                    enabled && valid && request != Adlx3DSettings::default(),
-                    egui::Button::new("Apply"),
-                )
-                .clicked()
-            {
+            let dirty = *settings != Adlx3DSettings::default();
+            let apply = ui
+                .horizontal(|ui| {
+                    let apply = ui
+                        .add_enabled(enabled && valid && dirty, egui::Button::new("Apply"))
+                        .clicked();
+                    if ui.add_enabled(dirty, egui::Button::new("Reset")).clicked() {
+                        *settings = Adlx3DSettings::default();
+                    }
+                    apply
+                })
+                .inner;
+            if apply {
+                let request = settings.clone();
                 self.queue(IpcRequest::SetAdlx3DSettings { settings: request });
             }
         });

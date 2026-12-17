@@ -52,6 +52,7 @@ pub fn show(ui: &mut Ui, s: &CoreStatusSnapshot) {
             ));
         }
         ui.label(format!("ADLX initialized / {}", yes(s.adlx.initialized)));
+        super::gpu_tuning::adlx_dll_path(ui, &s.adlx);
     });
     panel(ui, "SMBIOS memory modules", |ui| {
         if s.memory.modules.is_empty() {

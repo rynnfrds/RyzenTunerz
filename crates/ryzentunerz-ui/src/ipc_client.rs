@@ -10,8 +10,8 @@ use std::{
 };
 
 use ryzentunerz_common::{
-    IpcRequest, IpcResponse, MAX_IPC_FRAME_BYTES, PIPE_NAME, decode_json_line, encode_json_line,
-    shutdown_event_name,
+    BenchmarkPhase, IpcRequest, IpcResponse, MAX_IPC_FRAME_BYTES, PIPE_NAME, decode_json_line,
+    encode_json_line, shutdown_event_name,
 };
 use windows_sys::Win32::{
     Foundation::{
@@ -318,7 +318,15 @@ impl Client {
                         break false;
                     }
                 }
-                let poll_at = Instant::now() + Duration::from_secs(1);
+                let interval = if last_status.as_ref().is_some_and(|status| {
+                    status.benchmark.phase == BenchmarkPhase::Running
+                        || status.autotune.phase == BenchmarkPhase::Running
+                }) {
+                    Duration::from_millis(500)
+                } else {
+                    Duration::from_secs(1)
+                };
+                let poll_at = Instant::now() + interval;
                 let cmd = loop {
                     if shutdown() {
                         break 'worker true;

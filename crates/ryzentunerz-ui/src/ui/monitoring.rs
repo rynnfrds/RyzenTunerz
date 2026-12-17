@@ -80,7 +80,7 @@ pub(super) fn trends(
                         .iter()
                         .filter(|t| t.timestamp_unix_ms >= start)
                         .map(|t| (t.timestamp_unix_ms, read(t)));
-                    charts::line_chart(ui, points, (start, end), unit, 68.0, true);
+                    charts::line_chart(ui, points, (start, end), unit, 68.0, true, None);
                 });
             }
         });

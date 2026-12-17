@@ -4,6 +4,11 @@ impl Workspace {
     pub(super) fn overview(&mut self, ui: &mut Ui, s: &CoreStatusSnapshot) {
         panel(ui, "Live readings", |ui| {
             let t = s.telemetry.as_ref();
+            let gpu = s.adlx.gpu.as_ref();
+            let clock = t.and_then(|v| v.igpu_clk_mhz);
+            let temp = t.and_then(|v| v.igpu_temp_c.or(v.dgpu_temp_c));
+            let adlx_clock = gpu.and_then(|v| v.clock_mhz);
+            let adlx_temp = gpu.and_then(|v| v.temp_c);
             let metrics = [
                 (
                     "CPU temp",
@@ -37,14 +42,22 @@ impl Workspace {
                 ),
                 (
                     "Graphics speed",
-                    "iGPU Clock: Current operating frequency of the integrated Radeon GPU (MHz).",
-                    t.and_then(|v| v.igpu_clk_mhz),
+                    if clock.is_none() && adlx_clock.is_some() {
+                        "Current GPU clock (MHz). Source: AMD ADLX."
+                    } else {
+                        "Current integrated GPU clock (MHz)."
+                    },
+                    clock.or(adlx_clock),
                     "MHz",
                 ),
                 (
                     "Graphics temp",
-                    "iGPU Temperature: Current thermal sensor reading for the integrated Radeon GPU (°C).",
-                    t.and_then(|v| v.igpu_temp_c),
+                    if temp.is_none() && adlx_temp.is_some() {
+                        "Current GPU temperature (°C). Source: AMD ADLX."
+                    } else {
+                        "Current GPU temperature (°C)."
+                    },
+                    temp.or(adlx_temp),
                     "°C",
                 ),
                 (

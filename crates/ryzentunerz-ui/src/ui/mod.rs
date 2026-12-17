@@ -166,6 +166,7 @@ impl Workspace {
                     self.rule = None;
                 }
             }
+            IpcRequest::ApplyAutoTuneBest { .. } => self.recommendation_name.clear(),
             IpcRequest::SetAdlx3DSettings { .. } => self.gpu_settings = None,
             IpcRequest::SetBackgroundEfficiencyConfig { .. } => self.background = None,
             IpcRequest::SetAdaptiveConfig { .. } => self.adaptive = None,

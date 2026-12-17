@@ -27,6 +27,7 @@ pub fn line_chart(
     unit: &str,
     height: f32,
     timestamp: bool,
+    y_range: Option<std::ops::RangeInclusive<f32>>,
 ) {
     let points: Vec<_> = points
         .into_iter()
@@ -43,6 +44,7 @@ pub fn line_chart(
         ui.weak("No samples in this window");
         return;
     }
+    let (axis_min, axis_max) = y_range.map_or((min, max), |range| range.into_inner());
     let (outer, response) =
         ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     let mut rect = outer.shrink2(vec2(4.0, 8.0));
@@ -55,14 +57,16 @@ pub fn line_chart(
                 + (x.saturating_sub(domain.0) as f32
                     / domain.1.saturating_sub(domain.0).max(1) as f32)
                     * rect.width(),
-            rect.bottom() - ((y - min) / (max - min).max(0.01)) * rect.height(),
+            rect.bottom()
+                - ((y.clamp(axis_min, axis_max) - axis_min) / (axis_max - axis_min).max(0.01))
+                    * rect.height(),
         )
     };
     for i in 0..=4 {
         let y = egui::lerp(rect.bottom()..=rect.top(), i as f32 / 4.0);
         painter.hline(rect.x_range(), y, (1.0, c.line));
     }
-    for (value, y) in [(max, rect.top()), (min, rect.bottom())] {
+    for (value, y) in [(axis_max, rect.top()), (axis_min, rect.bottom())] {
         painter.text(
             pos2(outer.left(), y),
             Align2::LEFT_CENTER,

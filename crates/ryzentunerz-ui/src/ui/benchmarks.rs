@@ -1,5 +1,29 @@
 use super::*;
 
+pub(super) fn native_etw_note(ui: &mut Ui, s: &CoreStatusSnapshot) {
+    if !s.is_mock && !s.security.is_elevated && !s.capabilities.presentmon_available {
+        ui.weak("Native ETW may require Administrator privileges. You can configure PresentMon in Settings.");
+    }
+}
+
+pub(super) fn frametime_ceiling(samples: &[f32]) -> f32 {
+    let peak = samples
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .fold(0.0, f32::max);
+    (peak * 1.15).clamp(25.0, 250.0).ceil().max(peak)
+}
+
+fn capture_label(record: &BenchmarkRecord) -> &str {
+    let label = record.metadata.notes.trim();
+    if label.is_empty() {
+        &record.label
+    } else {
+        label
+    }
+}
+
 impl Workspace {
     pub(super) fn benchmarks(&mut self, ui: &mut Ui, s: &CoreStatusSnapshot) {
         let active = s.benchmark.phase == BenchmarkPhase::Running;
@@ -33,6 +57,13 @@ impl Workspace {
                     egui::Checkbox::new(&mut draft.prefer_presentmon, "Prefer PresentMon"),
                 );
             }
+            ui.add(
+                egui::TextEdit::singleline(&mut draft.notes)
+                    .hint_text("Optional label")
+                    .desired_width(180.0)
+                    .char_limit(64),
+            );
+            native_etw_note(ui, s);
             let target = draft.target_pid.is_some() || !draft.target_exe.trim().is_empty();
             ui.horizontal(|ui| {
                 if ui
@@ -82,13 +113,13 @@ impl Workspace {
                 return;
             };
             egui::ComboBox::from_id_salt("benchmark_record")
-                .selected_text(&candidate.label)
+                .selected_text(capture_label(candidate))
                 .show_ui(ui, |ui| {
                     for record in &s.benchmark_history {
                         ui.selectable_value(
                             &mut self.benchmark_selection,
                             record.id.clone(),
-                            &record.label,
+                            capture_label(record),
                         );
                     }
                 });
@@ -103,7 +134,7 @@ impl Workspace {
                 }
             ));
             if let Some(baseline) = baseline {
-                ui.label(format!("Baseline / {}", baseline.label));
+                ui.label(format!("Baseline / {}", capture_label(baseline)));
                 if !baseline
                     .metadata
                     .target_exe
@@ -116,7 +147,12 @@ impl Workspace {
                     );
                 }
             }
-            comparison(ui, baseline.map(|b| &b.metrics), Some(&candidate.metrics));
+            comparison(
+                ui,
+                baseline.map(|b| &b.metrics),
+                Some(&candidate.metrics),
+                baseline.is_some_and(|b| b.id == candidate.id),
+            );
             ui.weak(&candidate.metrics.stutter_definition);
             let samples = &candidate.metrics.frametime_samples_ms;
             charts::line_chart(
@@ -129,6 +165,7 @@ impl Workspace {
                 "ms",
                 100.0,
                 false,
+                Some(0.0..=frametime_ceiling(samples)),
             );
             ui.horizontal_wrapped(|ui| {
                 if ui
@@ -170,6 +207,7 @@ pub(super) fn comparison(
     ui: &mut Ui,
     baseline: Option<&BenchmarkMetrics>,
     candidate: Option<&BenchmarkMetrics>,
+    same_record: bool,
 ) {
     type Row = (
         &'static str,
@@ -186,10 +224,10 @@ pub(super) fn comparison(
         ("Stutters", "", |m| Some(m.stutter_count as f32)),
         ("Average package power", "W", |m| m.avg_power_w),
         ("Peak package power", "W", |m| m.peak_power_w),
-        ("Average CPU temperature", "C", |m| m.avg_cpu_temp_c),
-        ("Peak CPU temperature", "C", |m| m.peak_cpu_temp_c),
-        ("Average GPU temperature", "C", |m| m.avg_gpu_temp_c),
-        ("Peak GPU temperature", "C", |m| m.peak_gpu_temp_c),
+        ("Average CPU temperature", "°C", |m| m.avg_cpu_temp_c),
+        ("Peak CPU temperature", "°C", |m| m.peak_cpu_temp_c),
+        ("Average GPU temperature", "°C", |m| m.avg_gpu_temp_c),
+        ("Peak GPU temperature", "°C", |m| m.peak_gpu_temp_c),
         ("Efficiency", "FPS/W", |m| m.fps_per_watt),
         ("GPU busy", "ms", |m| m.avg_gpu_busy_ms),
     ];
@@ -208,7 +246,11 @@ pub(super) fn comparison(
                 ui.label(label);
                 ui.monospace(numeric(a, unit));
                 ui.monospace(numeric(b, unit));
-                ui.monospace(delta.map_or_else(|| "Unavailable".into(), |v| format!("{v:+.1}%")));
+                ui.monospace(if same_record {
+                    "Baseline".into()
+                } else {
+                    delta.map_or_else(|| "Unavailable".into(), |v| format!("{v:+.1}%"))
+                });
                 ui.end_row();
             }
         },
