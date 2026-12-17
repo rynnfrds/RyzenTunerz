@@ -13,6 +13,8 @@ pub struct TelemetryCollector {
     gpu: std::sync::OnceLock<Option<windows::GpuCounter>>,
     #[cfg(windows)]
     cpu_clock: std::sync::OnceLock<Option<windows::CpuClockCounter>>,
+    #[cfg(windows)]
+    cpu_util: std::sync::OnceLock<Option<windows::CpuUtilCounter>>,
 }
 
 pub(crate) fn compute_clock_stats<'a>(
@@ -133,13 +135,34 @@ impl TelemetryCollector {
                 snapshot.core_avg_clk_mhz.get_or_insert(avg_mhz);
                 snapshot.core_max_clk_mhz.get_or_insert(peak_mhz);
             }
-            if snapshot.dgpu_util_percent.is_none() {
+            self.cpu_util.get_or_init(windows::CpuUtilCounter::new);
+            if let Some(cpu_util) = self.cpu_util.get_mut().and_then(Option::as_mut) {
+                snapshot.per_core_util_percent = cpu_util.sample();
+            }
+            if let Some((used, available, pressure)) = windows::memory_status() {
+                snapshot.memory_used_mb = Some(used);
+                snapshot.memory_available_mb = Some(available);
+                snapshot.memory_pressure_percent = Some(pressure);
+            }
+            snapshot.battery_rate_mw = crate::power::battery_rate_mw();
+            if snapshot.igpu_util_percent.is_none() || snapshot.dgpu_util_percent.is_none() {
                 self.gpu.get_or_init(windows::GpuCounter::new);
-                snapshot.dgpu_util_percent = self
-                    .gpu
-                    .get_mut()
-                    .and_then(Option::as_mut)
-                    .and_then(windows::GpuCounter::sample);
+                if let Some(gpu) = self.gpu.get_mut().and_then(Option::as_mut) {
+                    let (igpu, dgpu) = gpu.sample();
+                    if snapshot.igpu_util_percent.is_none() && igpu.is_some() {
+                        // Mark the utilization source and keep the PM-table metrics intact.
+                        snapshot.igpu_util_percent = igpu;
+                        snapshot.gpu_telemetry_source = ryzentunerz_common::GpuTelemetrySource::Pdh;
+                    }
+                    let uses_pdh = snapshot.dgpu_util_percent.is_none() && dgpu.is_some();
+                    snapshot.dgpu_util_percent = snapshot.dgpu_util_percent.or(dgpu);
+                    if uses_pdh
+                        && snapshot.gpu_telemetry_source
+                            == ryzentunerz_common::GpuTelemetrySource::None
+                    {
+                        snapshot.gpu_telemetry_source = ryzentunerz_common::GpuTelemetrySource::Pdh;
+                    }
+                }
             }
         }
         snapshot.timestamp_unix_ms = SystemTime::now()

@@ -1,5 +1,7 @@
 use super::*;
-use ryzentunerz_common::{CpuPowerHint, GpuAdapterInfo, GpuVendor, TelemetrySource};
+use ryzentunerz_common::{
+    CpuPowerHint, CpuTopologyInfo, GpuAdapterInfo, GpuTelemetrySource, GpuVendor, TelemetrySource,
+};
 
 pub struct MockHardwareBackend {
     oem: TuningParams,
@@ -46,6 +48,16 @@ impl MockHardwareBackend {
             is_amd: true,
             bios_if_ver: Some(7),
             has_dgpu: true,
+            topology: Some(CpuTopologyInfo {
+                physical_cores: 6,
+                logical_cores: 12,
+                smt_enabled: true,
+                package_count: 1,
+                numa_nodes: 1,
+                l3_cache_groups: 1,
+                primary_core_logical_ids: (0..12).step_by(2).collect(),
+            }),
+            gpu_pci_device_ids: vec![r"PCI\VEN_1002&DEV_1681".into()],
             gpus: vec![
                 GpuAdapterInfo {
                     name: "AMD Radeon 660M".into(),
@@ -76,6 +88,8 @@ impl MockHardwareBackend {
             simulate_firmware_clamp_ma: None,
             telemetry: TelemetrySnapshot {
                 source: TelemetrySource::Mock,
+                gpu_telemetry_source: GpuTelemetrySource::Mock,
+                battery_rate_mw: Some(14_000),
                 ac_online: true,
                 battery_percent: Some(90),
                 tctl_temp_c: Some(42.),
@@ -132,6 +146,24 @@ impl MockHardwareBackend {
                 .map_or(400. + load * 550., |v| v as f32),
         );
         t.igpu_temp_c = t.tctl_temp_c.map(|c| c - 5.);
+        t.per_core_util_percent = (0..12)
+            .map(|core| (t.cpu_util_percent + (core as f32 - 5.5) * 2.).clamp(0., 100.))
+            .collect();
+        t.per_core_clk_mhz = (0..6).map(|core| clock + core as f32 * 25.).collect();
+        t.igpu_util_percent = Some(3. + load * 34.);
+        t.igpu_power_w = Some(0.8 + load * 6.);
+        t.tdc_vdd_a = Some(power * 0.9);
+        t.tdc_vdd_limit_a = Some(self.current.vrm_current_ma.map_or(65., watts));
+        t.edc_vdd_a = Some(power * 1.2);
+        t.edc_vdd_limit_a = Some(self.current.vrmmax_current_ma.map_or(90., watts));
+        t.tdc_soc_a = Some(2. + load * 8.);
+        t.tdc_soc_limit_a = Some(self.current.vrmsoc_current_ma.map_or(20., watts));
+        t.edc_soc_a = Some(3. + load * 10.);
+        t.edc_soc_limit_a = Some(self.current.vrmsocmax_current_ma.map_or(30., watts));
+        let used_mb = 4_096 + (load * 5_120.) as u64;
+        t.memory_used_mb = Some(used_mb);
+        t.memory_available_mb = Some(16_384 - used_mb);
+        t.memory_pressure_percent = Some(used_mb as f32 * 100. / 16_384.);
     }
 }
 

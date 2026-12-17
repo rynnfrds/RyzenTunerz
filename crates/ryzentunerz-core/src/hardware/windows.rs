@@ -1,4 +1,6 @@
 use super::{GpuAdapterInfo, SecurityStatus, classify_gpu};
+use ryzentunerz_common::{CpuTopologyInfo, GpuVendor};
+use std::collections::HashSet;
 use std::{
     path::Path,
     ptr::{null, null_mut},
@@ -9,8 +11,9 @@ use windows_sys::Win32::{
     System::{
         Registry::*,
         SystemInformation::{
-            GetLogicalProcessorInformationEx, RelationProcessorCore,
-            SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+            GROUP_AFFINITY, GetLogicalProcessorInformationEx, PROCESSOR_RELATIONSHIP, RelationAll,
+            RelationCache, RelationNumaNode, RelationNumaNodeEx, RelationProcessorCore,
+            RelationProcessorPackage,
         },
         Threading::{
             ALL_PROCESSOR_GROUPS, GetActiveProcessorCount, GetCurrentProcess, OpenProcessToken,
@@ -18,44 +21,64 @@ use windows_sys::Win32::{
     },
 };
 
-pub(super) fn topology() -> Option<(u32, u32)> {
+pub(super) fn detect_topology() -> Option<CpuTopologyInfo> {
     let mut len = 0;
-    // Only the common header is present at a fixed offset. Records have variable lengths.
-    unsafe {
-        GetLogicalProcessorInformationEx(RelationProcessorCore, null_mut(), &mut len);
-        if len == 0 {
-            return None;
-        }
-        let mut buf = vec![0u64; (len as usize).div_ceil(8)];
-        if GetLogicalProcessorInformationEx(
-            RelationProcessorCore,
-            buf.as_mut_ptr().cast(),
-            &mut len,
-        ) == 0
-        {
-            return None;
-        }
-        let mut physical = 0;
-        let mut pos = 0;
-        while pos < len {
-            if len - pos < 8 {
-                return None;
-            }
-            let record = buf
-                .as_ptr()
-                .cast::<u8>()
-                .add(pos as usize)
-                .cast::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>();
-            let size = (&raw const (*record).Size).read_unaligned();
-            if size < 8 || size > len - pos {
-                return None;
-            }
-            physical += 1;
-            pos += size;
-        }
-        let logical = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
-        (physical > 0 && logical >= physical).then_some((logical, physical))
+    unsafe { GetLogicalProcessorInformationEx(RelationAll, null_mut(), &mut len) };
+    if len == 0 {
+        return None;
     }
+    let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+    if unsafe { GetLogicalProcessorInformationEx(RelationAll, buf.as_mut_ptr().cast(), &mut len) }
+        == 0
+    {
+        return None;
+    }
+    // Windows returns variable-sized records with an 8-byte common header.
+    let mut bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), len as usize) };
+    let mut topology = CpuTopologyInfo {
+        logical_cores: unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) },
+        ..Default::default()
+    };
+    let mut nodes = HashSet::new();
+    while !bytes.is_empty() {
+        let relation = i32::from_ne_bytes(bytes.get(..4)?.try_into().ok()?);
+        let size = u32::from_ne_bytes(bytes.get(4..8)?.try_into().ok()?) as usize;
+        let payload = bytes.get(8..size)?;
+        match relation {
+            r if r == RelationProcessorCore => {
+                let start = std::mem::offset_of!(PROCESSOR_RELATIONSHIP, GroupMask);
+                let group_count = std::mem::offset_of!(PROCESSOR_RELATIONSHIP, GroupCount);
+                let count =
+                    u16::from_ne_bytes(payload.get(group_count..group_count + 2)?.try_into().ok()?);
+                let width = size_of::<GROUP_AFFINITY>();
+                let ids = payload
+                    .get(start..start + usize::from(count) * width)?
+                    .chunks_exact(width)
+                    .filter_map(|group| {
+                        // The complete GROUP_AFFINITY value is inside the record.
+                        let affinity =
+                            unsafe { group.as_ptr().cast::<GROUP_AFFINITY>().read_unaligned() };
+                        (affinity.Mask != 0).then(|| {
+                            u32::from(affinity.Group) * 64 + affinity.Mask.trailing_zeros()
+                        })
+                    });
+                topology.primary_core_logical_ids.push(ids.min()?);
+                topology.physical_cores += 1;
+                topology.smt_enabled |= payload[0] & 1 != 0;
+            }
+            r if r == RelationProcessorPackage => topology.package_count += 1,
+            r if r == RelationNumaNode || r == RelationNumaNodeEx => {
+                nodes.insert(u32::from_ne_bytes(payload.get(..4)?.try_into().ok()?));
+            }
+            r if r == RelationCache && payload.first() == Some(&3) => topology.l3_cache_groups += 1,
+            _ => {}
+        }
+        bytes = &bytes[size..];
+    }
+    topology.numa_nodes = nodes.len() as u32;
+    topology.primary_core_logical_ids.sort_unstable();
+    (topology.physical_cores > 0 && topology.logical_cores >= topology.physical_cores)
+        .then_some(topology)
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -92,6 +115,23 @@ impl Key {
         };
         (rc == ERROR_SUCCESS && len > 2)
             .then(|| String::from_utf16_lossy(&buf[..len as usize / 2 - 1]))
+    }
+
+    fn dword(&self, name: &str) -> Option<u32> {
+        let mut value = 0u32;
+        let mut len = size_of::<u32>() as u32;
+        let rc = unsafe {
+            RegGetValueW(
+                self.0,
+                null(),
+                wide(name).as_ptr(),
+                RRF_RT_REG_DWORD,
+                null_mut(),
+                (&raw mut value).cast(),
+                &mut len,
+            )
+        };
+        (rc == ERROR_SUCCESS).then_some(value)
     }
 }
 
@@ -143,12 +183,29 @@ fn visit_subkeys(path: &str, mut visit: impl FnMut(&Key, &str)) {
 }
 
 pub(crate) fn discrete_luids() -> Vec<String> {
+    adapter_luids(true)
+}
+
+pub(crate) fn integrated_luids() -> Vec<String> {
+    adapter_luids(false)
+}
+
+fn adapter_luids(discrete: bool) -> Vec<String> {
     let mut luids = Vec::new();
     visit_subkeys(r"SOFTWARE\Microsoft\DirectX", |key, _| {
         let Some(name) = key.string("Description") else {
             return;
         };
-        if !classify_gpu(&name, "", "").1 {
+        let id = key
+            .string("MatchingDeviceId")
+            .or_else(|| key.string("DeviceInstancePath"))
+            .or_else(|| {
+                let vendor = key.dword("VendorId")?;
+                let device = key.dword("DeviceId")?;
+                Some(format!(r"PCI\VEN_{vendor:04X}&DEV_{device:04X}"))
+            });
+        let (vendor, is_discrete) = classify_gpu(&name, "", id.as_deref().unwrap_or_default());
+        if matches!(vendor, GpuVendor::Virtual | GpuVendor::Other) || is_discrete != discrete {
             return;
         }
         let mut luid = 0u64;
@@ -171,8 +228,9 @@ pub(crate) fn discrete_luids() -> Vec<String> {
     luids
 }
 
-pub(super) fn gpus() -> Vec<GpuAdapterInfo> {
+pub(super) fn gpu_inventory() -> (Vec<GpuAdapterInfo>, Vec<String>) {
     let mut result = Vec::new();
+    let mut pci_ids = Vec::new();
     visit_subkeys(
         r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}",
         |key, sub| {
@@ -182,11 +240,12 @@ pub(super) fn gpus() -> Vec<GpuAdapterInfo> {
             let Some(name) = key.string("DriverDesc") else {
                 return;
             };
-            let (vendor, is_discrete) = classify_gpu(
-                &name,
-                &key.string("ProviderName").unwrap_or_default(),
-                &key.string("MatchingDeviceId").unwrap_or_default(),
-            );
+            let id = key.string("MatchingDeviceId").unwrap_or_default();
+            let (vendor, is_discrete) =
+                classify_gpu(&name, &key.string("ProviderName").unwrap_or_default(), &id);
+            if id.to_ascii_lowercase().starts_with("pci\\ven_") && !pci_ids.contains(&id) {
+                pci_ids.push(id);
+            }
             result.push(GpuAdapterInfo {
                 name,
                 vendor,
@@ -195,7 +254,7 @@ pub(super) fn gpus() -> Vec<GpuAdapterInfo> {
             });
         },
     );
-    result
+    (result, pci_ids)
 }
 
 fn elevated() -> bool {

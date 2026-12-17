@@ -12,6 +12,7 @@ use windows_sys::{
                 CallNtPowerInformation, GetSystemPowerStatus, ProcessorInformation,
                 SYSTEM_POWER_STATUS,
             },
+            SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
             Threading::GetSystemTimes,
         },
     },
@@ -135,55 +136,58 @@ fn pdh_double_samples(query: PDH_HQUERY, counter: PDH_HCOUNTER) -> Option<Vec<(S
     }
 }
 
-pub(super) struct CpuClockCounter {
+struct PdhCounter {
     query: PDH_HQUERY,
     counter: PDH_HCOUNTER,
-    base_mhz: f32,
 }
 
-// PDH queries are process handles, used exclusively via &mut self.
-unsafe impl Send for CpuClockCounter {}
-unsafe impl Sync for CpuClockCounter {}
+// Queries have no thread affinity and sampling requires exclusive access.
+unsafe impl Send for PdhCounter {}
+unsafe impl Sync for PdhCounter {}
 
-impl Drop for CpuClockCounter {
+impl Drop for PdhCounter {
     fn drop(&mut self) {
-        unsafe {
-            PdhCloseQuery(self.query);
-        }
+        unsafe { PdhCloseQuery(self.query) };
     }
 }
 
-impl CpuClockCounter {
-    pub(super) fn new() -> Option<Self> {
-        let base_mhz = processor_power_mhz()?.0;
+impl PdhCounter {
+    fn new(path: windows_sys::core::PCWSTR) -> Option<Self> {
         let mut query = null_mut();
         if unsafe { PdhOpenQueryW(null(), 0, &mut query) } != 0 {
             return None;
         }
-        let mut clock = Self {
+        let mut handle = Self {
             query,
             counter: null_mut(),
-            base_mhz,
         };
-        let rc = unsafe {
-            PdhAddEnglishCounterW(
-                query,
-                w!(r"\Processor Information(*)\% Processor Performance"),
-                0,
-                &mut clock.counter,
-            )
-        };
-        if rc != 0 {
+        if unsafe { PdhAddEnglishCounterW(query, path, 0, &mut handle.counter) } != 0 {
             return None;
         }
-        unsafe {
-            PdhCollectQueryData(clock.query);
-        }
-        Some(clock)
+        unsafe { PdhCollectQueryData(query) };
+        Some(handle)
+    }
+
+    fn sample(&mut self) -> Option<Vec<(String, f64)>> {
+        pdh_double_samples(self.query, self.counter)
+    }
+}
+
+pub(super) struct CpuClockCounter {
+    counter: PdhCounter,
+    base_mhz: f32,
+}
+
+impl CpuClockCounter {
+    pub(super) fn new() -> Option<Self> {
+        Some(Self {
+            base_mhz: processor_power_mhz()?.0,
+            counter: PdhCounter::new(w!(r"\Processor Information(*)\% Processor Performance"))?,
+        })
     }
 
     pub(super) fn sample(&mut self) -> Option<(f32, f32)> {
-        if let Some(samples) = pdh_double_samples(self.query, self.counter)
+        if let Some(samples) = self.counter.sample()
             && let Some(clocks) = compute_clock_stats(
                 samples.iter().map(|(name, v)| (name.as_str(), *v)),
                 self.base_mhz,
@@ -217,53 +221,74 @@ pub(super) fn power() -> Option<(bool, Option<u8>)> {
     ))
 }
 
-pub(super) struct GpuCounter {
-    query: PDH_HQUERY,
-    counter: PDH_HCOUNTER,
-    luids: Vec<String>,
+pub(super) struct CpuUtilCounter(PdhCounter);
+
+impl CpuUtilCounter {
+    pub(super) fn new() -> Option<Self> {
+        PdhCounter::new(w!(r"\Processor Information(*)\% Processor Utility"))
+            .or_else(|| PdhCounter::new(w!(r"\Processor(*)\% Processor Time")))
+            .map(Self)
+    }
+
+    pub(super) fn sample(&mut self) -> Vec<f32> {
+        let Some(samples) = self.0.sample() else {
+            return Vec::new();
+        };
+        let mut cores = samples
+            .into_iter()
+            .filter_map(|(name, usage)| {
+                let (group, core) = name.split_once(',').unwrap_or(("0", &name));
+                let id = (group.parse::<u32>().ok()?, core.parse::<u32>().ok()?);
+                (usage >= 0.).then_some((id, usage.min(100.) as f32))
+            })
+            .collect::<Vec<_>>();
+        cores.sort_unstable_by_key(|&(id, _)| id);
+        cores.into_iter().map(|(_, usage)| usage).collect()
+    }
 }
 
-// PDH queries are process handles, used exclusively via &mut self.
-unsafe impl Send for GpuCounter {}
-unsafe impl Sync for GpuCounter {}
-
-impl Drop for GpuCounter {
-    fn drop(&mut self) {
-        unsafe {
-            PdhCloseQuery(self.query);
-        }
+pub(super) fn memory_status() -> Option<(u64, u64, f32)> {
+    let mut status = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+        return None;
     }
+    let used = status.ullTotalPhys.checked_sub(status.ullAvailPhys)?;
+    Some((
+        used / 1_048_576,
+        status.ullAvailPhys / 1_048_576,
+        status.dwMemoryLoad as f32,
+    ))
+}
+
+pub(super) struct GpuCounter {
+    counter: PdhCounter,
+    igpu_luids: Vec<String>,
+    dgpu_luids: Vec<String>,
 }
 
 impl GpuCounter {
     pub(super) fn new() -> Option<Self> {
-        let luids = crate::hardware::discrete_luids();
-        if luids.is_empty() {
+        let igpu_luids = crate::hardware::integrated_luids();
+        let dgpu_luids = crate::hardware::discrete_luids();
+        if igpu_luids.is_empty() && dgpu_luids.is_empty() {
             return None;
         }
-        let mut query = null_mut();
-        if unsafe { PdhOpenQueryW(null(), 0, &mut query) } != 0 {
-            return None;
-        }
-        let mut gpu = Self {
-            query,
-            counter: null_mut(),
-            luids,
-        };
-        let rc = unsafe {
-            PdhAddEnglishCounterW(
-                query,
-                w!(r"\GPU Engine(*)\Utilization Percentage"),
-                0,
-                &mut gpu.counter,
-            )
-        };
-        (rc == 0).then_some(gpu)
+        Some(Self {
+            counter: PdhCounter::new(w!(r"\GPU Engine(*)\Utilization Percentage"))?,
+            igpu_luids,
+            dgpu_luids,
+        })
     }
 
-    pub(super) fn sample(&mut self) -> Option<f32> {
-        let samples = pdh_double_samples(self.query, self.counter)?;
-        let mut engines = HashMap::<String, f64>::new();
+    pub(super) fn sample(&mut self) -> (Option<f32>, Option<f32>) {
+        let Some(samples) = self.counter.sample() else {
+            return (None, None);
+        };
+        let mut integrated = HashMap::<String, f64>::new();
+        let mut discrete = HashMap::<String, f64>::new();
         for (raw_name, usage) in samples {
             if usage < 0. {
                 continue;
@@ -272,14 +297,22 @@ impl GpuCounter {
             let Some((_, engine)) = name.split_once("_luid_") else {
                 continue;
             };
-            if self.luids.iter().any(|id| name.contains(id)) {
-                *engines.entry(engine.to_owned()).or_default() += usage;
-            }
+            let counters = if self.igpu_luids.iter().any(|id| name.contains(id)) {
+                &mut integrated
+            } else if self.dgpu_luids.iter().any(|id| name.contains(id)) {
+                &mut discrete
+            } else {
+                continue;
+            };
+            *counters.entry(engine.to_owned()).or_default() += usage;
         }
-        // Sum processes sharing an engine, then use the busiest dGPU engine.
-        engines
-            .into_values()
-            .reduce(f64::max)
-            .map(|v| v.min(100.) as f32)
+        // Sum per-process utilization for each engine, then take the busiest engine.
+        let busiest = |engines: HashMap<String, f64>| {
+            engines
+                .into_values()
+                .reduce(f64::max)
+                .map(|v| v.min(100.) as f32)
+        };
+        (busiest(integrated), busiest(discrete))
     }
 }

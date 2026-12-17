@@ -1,6 +1,8 @@
 use ryzentunerz_common::{
-    MAX_CORE_PARKING_PCT, MAX_CPU_MAX_FREQ_MHZ, MIN_CORE_PARKING_PCT, MIN_CPU_MAX_FREQ_MHZ,
-    PowerState, ProcessorBoostMode, WindowsPowerConfig, WindowsPowerMode, WindowsPowerPlanInfo,
+    AdvancedProcessorPowerRequest, ApplyParamStatus, CoreParkingPolicy, MAX_CORE_PARKING_PCT,
+    MAX_CPU_MAX_FREQ_MHZ, MIN_CORE_PARKING_PCT, MIN_CPU_MAX_FREQ_MHZ, ParamReadback,
+    PerfScalingPolicy, PowerState, ProcessorBoostMode, WindowsPowerCapabilities,
+    WindowsPowerConfig, WindowsPowerMode, WindowsPowerPlanInfo,
 };
 use thiserror::Error;
 
@@ -8,6 +10,8 @@ use thiserror::Error;
 mod win32;
 #[cfg(windows)]
 pub use win32::Win32PowerProvider;
+#[cfg(windows)]
+pub(crate) use win32::battery_rate_mw;
 
 pub const BALANCED_PLAN: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
 pub const HIGH_PERFORMANCE_PLAN: &str = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
@@ -24,8 +28,14 @@ pub enum PowerError {
         "CPU max frequency must be 0 (unlimited) or {MIN_CPU_MAX_FREQ_MHZ}..={MAX_CPU_MAX_FREQ_MHZ} MHz"
     )]
     InvalidMaxFrequency,
-    #[error("Minimum unparked cores must be in {MIN_CORE_PARKING_PCT}..={MAX_CORE_PARKING_PCT}%")]
+    #[error(
+        "Unparked cores must be in {MIN_CORE_PARKING_PCT}..={MAX_CORE_PARKING_PCT}%, with minimum <= maximum"
+    )]
     InvalidCoreParking,
+    #[error("Invalid processor setting {0}: {1}")]
+    InvalidProcessorSetting(&'static str, u32),
+    #[error("Could not update {0}: {1}")]
+    ProcessorUpdate(String, String),
     #[error("{0} failed: {1}")]
     Windows(&'static str, std::io::Error),
 }
@@ -55,6 +65,238 @@ fn validate_processor_limits(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum ProcessorSetting {
+    Boost,
+    Min,
+    Max,
+    MaxFrequency,
+    MinUnparkedCores,
+    EnergyPreference,
+    PerfIncreasePolicy,
+    PerfDecreasePolicy,
+    PerfIncreaseThreshold,
+    PerfDecreaseThreshold,
+    PerfIncreaseInterval,
+    PerfDecreaseInterval,
+    MaxUnparkedCores,
+    ParkingIncreasePolicy,
+    ParkingDecreasePolicy,
+}
+
+impl ProcessorSetting {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Boost => "PERFBOOSTMODE",
+            Self::Min => "PROCTHROTTLEMIN",
+            Self::Max => "PROCTHROTTLEMAX",
+            Self::MaxFrequency => "PROCFREQMAX",
+            Self::MinUnparkedCores => "CPMINCORES",
+            Self::EnergyPreference => "PERFEPP",
+            Self::PerfIncreasePolicy => "PERFINCPOL",
+            Self::PerfDecreasePolicy => "PERFDECPOL",
+            Self::PerfIncreaseThreshold => "PERFINCTHRESH",
+            Self::PerfDecreaseThreshold => "PERFDECTHRESH",
+            Self::PerfIncreaseInterval => "PERFINCTIME",
+            Self::PerfDecreaseInterval => "PERFDECTIME",
+            Self::MaxUnparkedCores => "CPMAXCORES",
+            Self::ParkingIncreasePolicy => "CPINCPOL",
+            Self::ParkingDecreasePolicy => "CPDECPOL",
+        }
+    }
+
+    fn unit(self) -> &'static str {
+        match self {
+            Self::Min
+            | Self::Max
+            | Self::MinUnparkedCores
+            | Self::EnergyPreference
+            | Self::PerfIncreaseThreshold
+            | Self::PerfDecreaseThreshold
+            | Self::MaxUnparkedCores => "%",
+            Self::MaxFrequency => "MHz",
+            Self::Boost
+            | Self::PerfIncreasePolicy
+            | Self::PerfDecreasePolicy
+            | Self::ParkingIncreasePolicy
+            | Self::ParkingDecreasePolicy => "index",
+            Self::PerfIncreaseInterval | Self::PerfDecreaseInterval => "intervals",
+        }
+    }
+}
+
+fn processor_indices(
+    req: &AdvancedProcessorPowerRequest,
+) -> impl Iterator<Item = (ProcessorSetting, u32)> + '_ {
+    use ProcessorSetting::*;
+    [
+        (Boost, req.boost_mode.map(ProcessorBoostMode::to_index)),
+        (Min, req.min_state.map(u32::from)),
+        (Max, req.max_state.map(u32::from)),
+        (MaxFrequency, req.max_freq_mhz),
+        (MinUnparkedCores, req.min_parked_cores_pct.map(u32::from)),
+        (EnergyPreference, req.epp_percent.map(u32::from)),
+        (
+            PerfIncreasePolicy,
+            req.perf_inc_policy.map(PerfScalingPolicy::to_index),
+        ),
+        (
+            PerfDecreasePolicy,
+            req.perf_dec_policy.map(PerfScalingPolicy::to_index),
+        ),
+        (
+            PerfIncreaseThreshold,
+            req.perf_inc_threshold_pct.map(u32::from),
+        ),
+        (
+            PerfDecreaseThreshold,
+            req.perf_dec_threshold_pct.map(u32::from),
+        ),
+        (PerfIncreaseInterval, req.perf_inc_time),
+        (PerfDecreaseInterval, req.perf_dec_time),
+        (MaxUnparkedCores, req.max_parked_cores_pct.map(u32::from)),
+        (
+            ParkingIncreasePolicy,
+            req.core_parking_inc_policy.map(CoreParkingPolicy::to_index),
+        ),
+        (
+            ParkingDecreasePolicy,
+            req.core_parking_dec_policy.map(CoreParkingPolicy::to_index),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(setting, value)| value.map(|index| (setting, index)))
+}
+
+fn readback(
+    ac: bool,
+    setting: ProcessorSetting,
+    requested: u32,
+    actual: Option<u32>,
+    status: ApplyParamStatus,
+    detail: Option<String>,
+) -> ParamReadback {
+    ParamReadback {
+        name: format!("{} {}", if ac { "AC" } else { "DC" }, setting.label()),
+        requested: Some(f64::from(requested)),
+        actual: actual.map(f64::from),
+        unit: setting.unit().into(),
+        status,
+        detail,
+    }
+}
+
+fn verified_readback(
+    ac: bool,
+    setting: ProcessorSetting,
+    requested: u32,
+    actual: Option<u32>,
+) -> ParamReadback {
+    let (status, detail) = match actual {
+        Some(index) if index == requested => (ApplyParamStatus::Applied, None),
+        Some(_) => (
+            ApplyParamStatus::ClampedByFirmware,
+            Some("Windows returned a different index after activation".into()),
+        ),
+        None => (
+            ApplyParamStatus::Failed,
+            Some("Windows could not read the index after activation".into()),
+        ),
+    };
+    readback(ac, setting, requested, actual, status, detail)
+}
+
+pub(crate) fn validate_advanced_request(
+    req: &AdvancedProcessorPowerRequest,
+) -> Result<(), PowerError> {
+    validate(req.min_state, req.max_state)?;
+    validate_processor_limits(req.max_freq_mhz, req.min_parked_cores_pct)?;
+    use ProcessorSetting::*;
+    for (setting, value) in processor_indices(req) {
+        let valid = match setting {
+            EnergyPreference | PerfIncreaseThreshold | PerfDecreaseThreshold | MaxUnparkedCores => {
+                value <= 100
+            }
+            PerfDecreasePolicy => value <= 2,
+            PerfIncreaseInterval | PerfDecreaseInterval => (1..=100).contains(&value),
+            _ => true,
+        };
+        if !valid {
+            return Err(PowerError::InvalidProcessorSetting(setting.label(), value));
+        }
+    }
+    if req.min_parked_cores_pct.unwrap_or(0) > req.max_parked_cores_pct.unwrap_or(100) {
+        return Err(PowerError::InvalidCoreParking);
+    }
+    Ok(())
+}
+
+fn config_requests(
+    cfg: &WindowsPowerConfig,
+    ac_online: bool,
+) -> (AdvancedProcessorPowerRequest, AdvancedProcessorPowerRequest) {
+    let mut ac = AdvancedProcessorPowerRequest {
+        boost_mode: cfg.boost_mode,
+        min_state: cfg.min_processor_state,
+        max_state: cfg.max_processor_state,
+        max_freq_mhz: cfg.max_freq_mhz,
+        min_parked_cores_pct: cfg.min_parked_cores_pct,
+        epp_percent: cfg.epp_percent,
+        perf_inc_policy: cfg.perf_inc_policy,
+        perf_dec_policy: cfg.perf_dec_policy,
+        perf_inc_threshold_pct: cfg.perf_inc_threshold_pct,
+        perf_dec_threshold_pct: cfg.perf_dec_threshold_pct,
+        perf_inc_time: cfg.perf_inc_time,
+        perf_dec_time: cfg.perf_dec_time,
+        max_parked_cores_pct: cfg.max_parked_cores_pct,
+        core_parking_inc_policy: cfg.core_parking_inc_policy,
+        core_parking_dec_policy: cfg.core_parking_dec_policy,
+    };
+    let mut dc = AdvancedProcessorPowerRequest {
+        boost_mode: cfg.dc_boost_mode,
+        min_state: cfg.dc_min_processor_state,
+        max_state: cfg.dc_max_processor_state,
+        max_freq_mhz: cfg.dc_max_freq_mhz,
+        min_parked_cores_pct: cfg.dc_min_parked_cores_pct,
+        epp_percent: cfg.dc_epp_percent,
+        perf_inc_policy: cfg.dc_perf_inc_policy,
+        perf_dec_policy: cfg.dc_perf_dec_policy,
+        perf_inc_threshold_pct: cfg.dc_perf_inc_threshold_pct,
+        perf_dec_threshold_pct: cfg.dc_perf_dec_threshold_pct,
+        perf_inc_time: cfg.dc_perf_inc_time,
+        perf_dec_time: cfg.dc_perf_dec_time,
+        max_parked_cores_pct: cfg.dc_max_parked_cores_pct,
+        core_parking_inc_policy: cfg.dc_core_parking_inc_policy,
+        core_parking_dec_policy: cfg.dc_core_parking_dec_policy,
+    };
+    // Legacy profiles with AC fields only applied the basic indices to the current source.
+    if !ac_online
+        && dc == AdvancedProcessorPowerRequest::default()
+        && processor_indices(&ac).all(|(setting, _)| {
+            matches!(
+                setting,
+                ProcessorSetting::Boost
+                    | ProcessorSetting::Min
+                    | ProcessorSetting::Max
+                    | ProcessorSetting::MaxFrequency
+                    | ProcessorSetting::MinUnparkedCores
+            )
+        })
+    {
+        dc = std::mem::take(&mut ac);
+    }
+    (ac, dc)
+}
+
+pub(crate) fn validate_windows_config(
+    cfg: &WindowsPowerConfig,
+    ac_online: bool,
+) -> Result<(), PowerError> {
+    let (ac, dc) = config_requests(cfg, ac_online);
+    validate_advanced_request(&ac)?;
+    validate_advanced_request(&dc)
+}
+
 pub trait PowerProvider: Send + Sync {
     fn read_state(&self) -> Result<PowerState, PowerError>;
     fn plan_supports_overlay(&self, guid: &str, _ac_online: bool) -> bool {
@@ -75,63 +317,107 @@ pub trait PowerProvider: Send + Sync {
         min_parked_cores_pct: Option<u8>,
     ) -> Result<(), PowerError>;
 
+    fn apply_advanced_processor_settings(
+        &mut self,
+        ac: bool,
+        req: &AdvancedProcessorPowerRequest,
+    ) -> Result<Vec<ParamReadback>, PowerError> {
+        validate_advanced_request(req)?;
+        if processor_indices(req).next().is_none() {
+            return Ok(Vec::new());
+        }
+        if req.boost_mode.is_some()
+            || req.min_state.is_some()
+            || req.max_state.is_some()
+            || req.max_freq_mhz.is_some()
+            || req.min_parked_cores_pct.is_some()
+        {
+            self.set_processor_settings(
+                ac,
+                req.boost_mode,
+                req.min_state,
+                req.max_state,
+                req.max_freq_mhz,
+                req.min_parked_cores_pct,
+            )?;
+        }
+        let state = self.read_state()?;
+        Ok(processor_indices(req)
+            .map(|(setting, index)| {
+                let actual = match (ac, setting) {
+                    (true, ProcessorSetting::Boost) => {
+                        state.ac_boost_mode.map(ProcessorBoostMode::to_index)
+                    }
+                    (false, ProcessorSetting::Boost) => {
+                        state.dc_boost_mode.map(ProcessorBoostMode::to_index)
+                    }
+                    (true, ProcessorSetting::Min) => state.ac_min_state.map(u32::from),
+                    (false, ProcessorSetting::Min) => state.dc_min_state.map(u32::from),
+                    (true, ProcessorSetting::Max) => state.ac_max_state.map(u32::from),
+                    (false, ProcessorSetting::Max) => state.dc_max_state.map(u32::from),
+                    (true, ProcessorSetting::MaxFrequency) => state.ac_max_freq_mhz,
+                    (false, ProcessorSetting::MaxFrequency) => state.dc_max_freq_mhz,
+                    (true, ProcessorSetting::MinUnparkedCores) => {
+                        state.ac_min_parked_cores_pct.map(u32::from)
+                    }
+                    (false, ProcessorSetting::MinUnparkedCores) => {
+                        state.dc_min_parked_cores_pct.map(u32::from)
+                    }
+                    _ => {
+                        return readback(
+                            ac,
+                            setting,
+                            index,
+                            None,
+                            ApplyParamStatus::Unsupported,
+                            None,
+                        );
+                    }
+                };
+                verified_readback(ac, setting, index, actual)
+            })
+            .collect())
+    }
+
     fn apply_windows_config(
         &mut self,
         cfg: &WindowsPowerConfig,
         ac_online: bool,
     ) -> Result<(), PowerError> {
-        validate(cfg.min_processor_state, cfg.max_processor_state)?;
-        validate(cfg.dc_min_processor_state, cfg.dc_max_processor_state)?;
-        validate_processor_limits(cfg.max_freq_mhz, cfg.min_parked_cores_pct)?;
-        validate_processor_limits(cfg.dc_max_freq_mhz, cfg.dc_min_parked_cores_pct)?;
+        self.apply_windows_config_with_readback(cfg, ac_online)
+            .map(|_| ())
+    }
+
+    fn apply_windows_config_with_readback(
+        &mut self,
+        cfg: &WindowsPowerConfig,
+        ac_online: bool,
+    ) -> Result<Vec<ParamReadback>, PowerError> {
+        let (ac, dc) = config_requests(cfg, ac_online);
+        validate_advanced_request(&ac)?;
+        validate_advanced_request(&dc)?;
         if let Some(guid) = cfg.power_plan_guid.as_deref() {
             if cfg.power_mode.is_some() && !self.plan_supports_overlay(guid, ac_online) {
                 return Err(PowerError::OverlayUnsupported);
             }
             self.set_power_plan(guid)?;
         }
-        let has_dc_fields = cfg.dc_boost_mode.is_some()
-            || cfg.dc_min_processor_state.is_some()
-            || cfg.dc_max_processor_state.is_some()
-            || cfg.dc_max_freq_mhz.is_some()
-            || cfg.dc_min_parked_cores_pct.is_some();
-        let has_ac_fields = cfg.boost_mode.is_some()
-            || cfg.min_processor_state.is_some()
-            || cfg.max_processor_state.is_some()
-            || cfg.max_freq_mhz.is_some()
-            || cfg.min_parked_cores_pct.is_some();
-
-        if has_ac_fields || has_dc_fields {
-            // Avoid writing indices if the requested overlay cannot be applied.
+        let mut entries = Vec::new();
+        if ac != AdvancedProcessorPowerRequest::default()
+            || dc != AdvancedProcessorPowerRequest::default()
+        {
             if cfg.power_mode.is_some() && !self.read_state()?.overlay_supported_on_active_plan {
                 return Err(PowerError::OverlayUnsupported);
             }
-            if has_ac_fields {
-                self.set_processor_settings(
-                    has_dc_fields || ac_online,
-                    cfg.boost_mode,
-                    cfg.min_processor_state,
-                    cfg.max_processor_state,
-                    cfg.max_freq_mhz,
-                    cfg.min_parked_cores_pct,
-                )?;
-            }
-            if has_dc_fields {
-                self.set_processor_settings(
-                    false,
-                    cfg.dc_boost_mode,
-                    cfg.dc_min_processor_state,
-                    cfg.dc_max_processor_state,
-                    cfg.dc_max_freq_mhz,
-                    cfg.dc_min_parked_cores_pct,
-                )?;
+            for (is_ac, request) in [(true, &ac), (false, &dc)] {
+                entries.extend(self.apply_advanced_processor_settings(is_ac, request)?);
             }
         }
         // Reactivating a plan after writing indices can reset its overlay.
         if let Some(mode) = cfg.power_mode {
             self.set_power_mode(mode)?;
         }
-        Ok(())
+        Ok(entries)
     }
 }
 
@@ -162,6 +448,42 @@ impl Default for MockPowerProvider {
             dc_min_state: Some(5),
             ac_max_state: Some(100),
             dc_max_state: Some(100),
+            battery_rate_mw: Some(14_000),
+            windows_capabilities: WindowsPowerCapabilities {
+                epp: true,
+                boost_mode: true,
+                min_max_state: true,
+                max_freq: true,
+                core_parking_min: true,
+                core_parking_max: true,
+                core_parking_policies: true,
+                perf_policies: true,
+                perf_thresholds: true,
+                perf_intervals: true,
+                autonomous_cppc_enabled: Some(true),
+                cppc_explanation: "Mock autonomous CPPC enabled".into(),
+            },
+            ac_epp_percent: Some(35),
+            dc_epp_percent: Some(65),
+            ac_perf_inc_policy: Some(PerfScalingPolicy::Ideal),
+            dc_perf_inc_policy: Some(PerfScalingPolicy::Ideal),
+            ac_perf_dec_policy: Some(PerfScalingPolicy::Ideal),
+            dc_perf_dec_policy: Some(PerfScalingPolicy::Ideal),
+            ac_perf_inc_threshold_pct: Some(65),
+            dc_perf_inc_threshold_pct: Some(65),
+            ac_perf_dec_threshold_pct: Some(35),
+            dc_perf_dec_threshold_pct: Some(35),
+            ac_perf_inc_time: Some(1),
+            dc_perf_inc_time: Some(1),
+            ac_perf_dec_time: Some(1),
+            dc_perf_dec_time: Some(1),
+            ac_max_parked_cores_pct: Some(100),
+            dc_max_parked_cores_pct: Some(100),
+            ac_core_parking_inc_policy: Some(CoreParkingPolicy::Ideal),
+            dc_core_parking_inc_policy: Some(CoreParkingPolicy::Ideal),
+            ac_core_parking_dec_policy: Some(CoreParkingPolicy::Ideal),
+            dc_core_parking_dec_policy: Some(CoreParkingPolicy::Ideal),
+
             ..Default::default()
         };
         let mut other_plan = PowerState {
@@ -207,6 +529,7 @@ impl MockPowerProvider {
     }
     pub fn set_ac_online(&mut self, online: bool) {
         self.state.ac_online = online;
+        self.state.battery_rate_mw = Some(if online { 14_000 } else { -11_000 });
     }
 }
 
@@ -236,6 +559,7 @@ impl PowerProvider for MockPowerProvider {
         }
         self.other_plan.ac_online = self.state.ac_online;
         self.other_plan.battery_percent = self.state.battery_percent;
+        self.other_plan.battery_rate_mw = self.state.battery_rate_mw;
         self.other_plan.energy_saver_active = self.state.energy_saver_active;
         std::mem::swap(&mut self.state, &mut self.other_plan);
         Ok(())
@@ -275,6 +599,109 @@ impl PowerProvider for MockPowerProvider {
         *freq = max_freq_mhz.or(*freq);
         *parking = min_parked_cores_pct.or(*parking);
         Ok(())
+    }
+    fn apply_advanced_processor_settings(
+        &mut self,
+        ac: bool,
+        req: &AdvancedProcessorPowerRequest,
+    ) -> Result<Vec<ParamReadback>, PowerError> {
+        validate_advanced_request(req)?;
+        let (min, max) = if ac {
+            (
+                self.state.ac_min_parked_cores_pct,
+                self.state.ac_max_parked_cores_pct,
+            )
+        } else {
+            (
+                self.state.dc_min_parked_cores_pct,
+                self.state.dc_max_parked_cores_pct,
+            )
+        };
+        if req.min_parked_cores_pct.or(min).unwrap_or(0)
+            > req.max_parked_cores_pct.or(max).unwrap_or(100)
+        {
+            return Err(PowerError::InvalidCoreParking);
+        }
+        self.set_processor_settings(
+            ac,
+            req.boost_mode,
+            req.min_state,
+            req.max_state,
+            req.max_freq_mhz,
+            req.min_parked_cores_pct,
+        )?;
+        let state = &mut self.state;
+        if ac {
+            state.ac_epp_percent = req.epp_percent.or(state.ac_epp_percent);
+        } else {
+            state.dc_epp_percent = req.epp_percent.or(state.dc_epp_percent);
+        }
+        if ac {
+            state.ac_perf_inc_policy = req.perf_inc_policy.or(state.ac_perf_inc_policy);
+        } else {
+            state.dc_perf_inc_policy = req.perf_inc_policy.or(state.dc_perf_inc_policy);
+        }
+        if ac {
+            state.ac_perf_dec_policy = req.perf_dec_policy.or(state.ac_perf_dec_policy);
+        } else {
+            state.dc_perf_dec_policy = req.perf_dec_policy.or(state.dc_perf_dec_policy);
+        }
+        if ac {
+            state.ac_perf_inc_threshold_pct = req
+                .perf_inc_threshold_pct
+                .or(state.ac_perf_inc_threshold_pct);
+        } else {
+            state.dc_perf_inc_threshold_pct = req
+                .perf_inc_threshold_pct
+                .or(state.dc_perf_inc_threshold_pct);
+        }
+        if ac {
+            state.ac_perf_dec_threshold_pct = req
+                .perf_dec_threshold_pct
+                .or(state.ac_perf_dec_threshold_pct);
+        } else {
+            state.dc_perf_dec_threshold_pct = req
+                .perf_dec_threshold_pct
+                .or(state.dc_perf_dec_threshold_pct);
+        }
+        if ac {
+            state.ac_perf_inc_time = req.perf_inc_time.or(state.ac_perf_inc_time);
+        } else {
+            state.dc_perf_inc_time = req.perf_inc_time.or(state.dc_perf_inc_time);
+        }
+        if ac {
+            state.ac_perf_dec_time = req.perf_dec_time.or(state.ac_perf_dec_time);
+        } else {
+            state.dc_perf_dec_time = req.perf_dec_time.or(state.dc_perf_dec_time);
+        }
+        if ac {
+            state.ac_max_parked_cores_pct =
+                req.max_parked_cores_pct.or(state.ac_max_parked_cores_pct);
+        } else {
+            state.dc_max_parked_cores_pct =
+                req.max_parked_cores_pct.or(state.dc_max_parked_cores_pct);
+        }
+        if ac {
+            state.ac_core_parking_inc_policy = req
+                .core_parking_inc_policy
+                .or(state.ac_core_parking_inc_policy);
+        } else {
+            state.dc_core_parking_inc_policy = req
+                .core_parking_inc_policy
+                .or(state.dc_core_parking_inc_policy);
+        }
+        if ac {
+            state.ac_core_parking_dec_policy = req
+                .core_parking_dec_policy
+                .or(state.ac_core_parking_dec_policy);
+        } else {
+            state.dc_core_parking_dec_policy = req
+                .core_parking_dec_policy
+                .or(state.dc_core_parking_dec_policy);
+        }
+        Ok(processor_indices(req)
+            .map(|(setting, index)| verified_readback(ac, setting, index, Some(index)))
+            .collect())
     }
 }
 
@@ -340,6 +767,54 @@ mod tests {
         assert!(!p.state.ac_online);
         p.set_power_plan(BALANCED_PLAN).unwrap();
         assert_eq!(p.state, state);
+    }
+
+    #[test]
+    fn advanced_indices_are_verified_and_independent_by_power_source() {
+        let mut power = MockPowerProvider::new();
+        let config = WindowsPowerConfig {
+            epp_percent: Some(30),
+            dc_epp_percent: Some(80),
+            perf_inc_policy: Some(PerfScalingPolicy::IdealAggressive),
+            dc_core_parking_inc_policy: Some(CoreParkingPolicy::Rocket),
+            ..Default::default()
+        };
+        let entries = power
+            .apply_windows_config_with_readback(&config, false)
+            .unwrap();
+        assert_eq!(entries.len(), 4);
+        assert!(
+            entries
+                .iter()
+                .all(|entry| entry.status == ApplyParamStatus::Applied)
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.name == "AC PERFEPP" && entry.actual == Some(30.))
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.name == "DC PERFEPP" && entry.actual == Some(80.))
+        );
+        let after = power.read_state().unwrap();
+        assert_eq!(after.ac_perf_inc_policy, config.perf_inc_policy);
+        assert_eq!(
+            after.dc_core_parking_inc_policy,
+            config.dc_core_parking_inc_policy
+        );
+
+        let invalid = AdvancedProcessorPowerRequest {
+            epp_percent: Some(35),
+            perf_dec_policy: Some(PerfScalingPolicy::IdealAggressive),
+            ..Default::default()
+        };
+        assert!(matches!(
+            power.apply_advanced_processor_settings(false, &invalid),
+            Err(PowerError::InvalidProcessorSetting("PERFDECPOL", 3))
+        ));
+        assert_eq!(power.read_state().unwrap(), after);
     }
 
     #[test]

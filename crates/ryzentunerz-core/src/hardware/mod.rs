@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(crate) use windows::discrete_luids;
+pub(crate) use windows::{discrete_luids, integrated_luids};
 
 pub fn classify_cpuid_family(vendor: &str, family: u32, model: u32) -> RyzenFamily {
     use RyzenFamily::*;
@@ -80,14 +80,17 @@ pub fn detect_hardware() -> HardwareInfo {
     #[cfg(not(target_arch = "x86_64"))]
     let mut info = HardwareInfo::default();
     #[cfg(windows)]
-    let topology = windows::topology();
-    #[cfg(not(windows))]
-    let topology = None;
-    (info.logical_cores, info.physical_cores) = topology.unwrap_or_else(|| {
-        let count = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
-        (count, count)
-    });
-    info.gpus = detect_gpus();
+    {
+        info.topology = windows::detect_topology();
+        (info.gpus, info.gpu_pci_device_ids) = windows::gpu_inventory();
+    }
+    (info.logical_cores, info.physical_cores) = info.topology.as_ref().map_or_else(
+        || {
+            let count = std::thread::available_parallelism().map_or(1, |n| n.get() as u32);
+            (count, count)
+        },
+        |topology| (topology.logical_cores, topology.physical_cores),
+    );
     info.has_dgpu = info.gpus.iter().any(|gpu| gpu.is_discrete);
     info
 }
@@ -95,7 +98,7 @@ pub fn detect_hardware() -> HardwareInfo {
 pub fn detect_gpus() -> Vec<GpuAdapterInfo> {
     #[cfg(windows)]
     {
-        windows::gpus()
+        windows::gpu_inventory().0
     }
     #[cfg(not(windows))]
     {
@@ -134,6 +137,43 @@ fn classify_gpu(name: &str, provider: &str, device: &str) -> (GpuVendor, bool) {
         || desc.contains("radeon")
         || desc.contains("advanced micro devices")
     {
+        let integrated_pci = device.to_ascii_lowercase().split(['&', '\\']).any(|part| {
+            matches!(
+                part,
+                "dev_1681"
+                    | "dev_15bf"
+                    | "dev_15c8"
+                    | "dev_1900"
+                    | "dev_150e"
+                    | "dev_1586"
+                    | "dev_1638"
+                    | "dev_1636"
+                    | "dev_164c"
+                    | "dev_164e"
+                    | "dev_15d8"
+                    | "dev_15dd"
+                    | "dev_15e7"
+                    | "dev_1506"
+                    | "dev_163f"
+                    | "dev_1507"
+            )
+        });
+        let integrated_name = [
+            "radeon(tm) graphics",
+            "radeon 660m",
+            "radeon 680m",
+            "radeon rx 680 graphics",
+            "radeon 740m",
+            "radeon 760m",
+            "radeon 780m",
+            "radeon 880m",
+            "radeon 890m",
+        ]
+        .iter()
+        .any(|model| name.contains(model));
+        if integrated_pci || integrated_name {
+            return (Amd, false);
+        }
         let discrete = [
             "radeon rx",
             "radeon(tm) rx",
@@ -197,7 +237,7 @@ pub fn hardware_capabilities(family: RyzenFamily) -> Capabilities {
         cpu_boost_mode: true,
         windows_power_plan: true,
         windows_power_mode: true,
-        notes: Vec::new(),
+        ..Default::default()
     };
     if !supported {
         caps.notes
@@ -375,6 +415,25 @@ pub fn detect_security_status(
 mod tests {
     use super::*;
     use RyzenFamily::*;
+    #[test]
+    fn amd_integrated_ids_take_precedence_over_rx_branding() {
+        use GpuVendor::Amd;
+        for (name, id) in [
+            ("AMD Radeon RX 680 Graphics", r"PCI\VEN_1002&DEV_1681"),
+            (
+                "AMD Radeon RX Graphics",
+                r"PCI\VEN_1002&DEV_15BF&SUBSYS_00000000",
+            ),
+            ("AMD Radeon RX 680 Graphics", ""),
+            ("AMD Radeon 890M", ""),
+        ] {
+            assert_eq!(classify_gpu(name, "", id), (Amd, false));
+        }
+        for name in ["AMD Radeon RX 6600M", "AMD Radeon RX 7600S"] {
+            assert_eq!(classify_gpu(name, "", ""), (Amd, true));
+        }
+    }
+
     #[test]
     fn cpuid_matrix() {
         assert_eq!(signature(0x00a40f41), (0x19, 68, 1)); // Ryzen 5 6600H

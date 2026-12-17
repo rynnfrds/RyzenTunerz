@@ -982,6 +982,7 @@ fn integration_backend_path_validation_rejects_unc_and_untrusted_elevated_paths(
         apply_profile_on_startup: false,
         ryzenadj_dll_path: Some(r"\\evil-server\share\libryzenadj.dll".into()),
         ryzenadj_cli_path: None,
+        presentmon_path: None,
     });
     assert!(matches!(
         resp,

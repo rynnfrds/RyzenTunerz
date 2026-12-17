@@ -1,4 +1,7 @@
-use crate::backend::{BackendError, HardwareBackend, TuningParamCommand};
+use crate::{
+    backend::{BackendError, HardwareBackend, TuningParamCommand},
+    power::{PowerError, validate_windows_config},
+};
 use ryzentunerz_common::{
     ApplyParamStatus, Capabilities, CpuPowerHint, HardwareInfo, MAX_CO_ALL_CORE, MAX_FCLK_MHZ,
     MAX_GFXCLK_MHZ, MAX_IGPU_CLOCK_MHZ, MAX_SKIN_TEMP_C, MAX_TIME_CONSTANT_S, MAX_VRM_CURRENT_MA,
@@ -31,6 +34,15 @@ pub enum SafetyError {
     FamilyMismatch,
     #[error(transparent)]
     Backend(#[from] BackendError),
+    #[error(transparent)]
+    ProcessorPower(#[from] PowerError),
+}
+
+pub(crate) fn validate_windows_power(
+    settings: &WindowsPowerConfig,
+    ac_online: bool,
+) -> Result<(), SafetyError> {
+    Ok(validate_windows_config(settings, ac_online)?)
 }
 
 fn bound(name: &'static str, value: i64, min: i64, max: i64) -> Result<(), SafetyError> {

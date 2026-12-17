@@ -43,6 +43,7 @@ impl AdaptiveEngine {
             last_reason: last.map(|d| d.reason.clone()).unwrap_or_default(),
             last_adjustment_unix_ms: self.last_adjustment,
             recent_decisions: self.recent_decisions.iter().cloned().collect(),
+            ..Default::default()
         }
     }
 

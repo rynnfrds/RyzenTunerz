@@ -65,6 +65,11 @@ pub struct BackendTelemetryReadout {
     pub limits: TuningParams,
 }
 
+// PM table clocks below 10 are GHz. CLI builds can also print MHz.
+fn clock_to_mhz(value: f32) -> f32 {
+    if value < 10.0 { value * 1000.0 } else { value }
+}
+
 fn rounded_limit(value: Option<f32>, scale: f32) -> Option<u32> {
     value
         .filter(|v| v.is_finite() && *v >= 0.)

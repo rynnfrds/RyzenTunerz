@@ -9,6 +9,7 @@ fn update(c: &RyzenTunerzConfig) -> IpcRequest {
         reapply_on_resume: c.reapply_on_resume,
         ryzenadj_dll_path: c.ryzenadj_dll_path.clone(),
         ryzenadj_cli_path: c.ryzenadj_cli_path.clone(),
+        presentmon_path: c.presentmon_path.clone(),
     }
 }
 

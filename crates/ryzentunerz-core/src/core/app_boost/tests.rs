@@ -113,6 +113,7 @@ fn all_options() -> AppBoostOptions {
         process_priority: AppProcessPriority::High,
         disable_core_parking: true,
         high_precision_timer: true,
+        ..Default::default()
     }
 }
 

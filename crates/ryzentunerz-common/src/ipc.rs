@@ -2,9 +2,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::types::{
-    AdaptiveConfig, AppRule, CoreStatusSnapshot, HotkeyConfig, OsdConfig, PowerAutomationConfig,
-    ProcessorBoostMode, Profile, RunningAppInfo, TelemetrySnapshot, ThemeMode, TuningParams,
-    WatchdogConfig, WindowsPowerConfig, WindowsPowerMode,
+    AdaptiveConfig, Adlx3DSettings, AdvancedProcessorPowerRequest, AppRule, AutoTuneConfig,
+    BackgroundEfficiencyConfig, BenchmarkConfig, CoreStatusSnapshot, HotkeyConfig, OsdConfig,
+    PowerAutomationConfig, ProcessorBoostMode, Profile, RunningAppInfo, TelemetrySnapshot,
+    ThemeMode, TuningParams, WatchdogConfig, WindowsPowerConfig, WindowsPowerMode,
 };
 
 /// Named pipe endpoint for `ryzentunerz-core` <-> `ryzentunerz-ui` local communication.
@@ -89,6 +90,36 @@ pub enum IpcRequest {
         #[serde(default)]
         min_parked_cores_pct: Option<u8>,
     },
+    SetAdvancedProcessorPower {
+        ac: bool,
+        settings: AdvancedProcessorPowerRequest,
+    },
+    SetBackgroundEfficiencyConfig {
+        config: BackgroundEfficiencyConfig,
+    },
+    RunMemoryBenchmark,
+    SetAdlx3DSettings {
+        settings: Adlx3DSettings,
+    },
+    StartBenchmark {
+        config: BenchmarkConfig,
+    },
+    CancelBenchmark,
+    DeleteBenchmark {
+        id: String,
+    },
+    SetBenchmarkBaseline {
+        id: String,
+    },
+    StartAutoTune {
+        config: AutoTuneConfig,
+    },
+    CancelAutoTune,
+    ApplyAutoTuneBest {
+        #[serde(default)]
+        save_profile_name: Option<String>,
+    },
+    RollbackAutoTune,
     SetAdaptiveConfig {
         config: AdaptiveConfig,
     },
@@ -111,6 +142,8 @@ pub enum IpcRequest {
         apply_profile_on_startup: bool,
         ryzenadj_dll_path: Option<String>,
         ryzenadj_cli_path: Option<String>,
+        #[serde(default)]
+        presentmon_path: Option<String>,
     },
     SetOsdConfig {
         config: OsdConfig,
@@ -135,6 +168,8 @@ pub enum IpcRequest {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+// Keep the existing public response shape and avoid a heap allocation for each sample.
+#[allow(clippy::large_enum_variant)]
 pub enum IpcResponse {
     Status(Box<CoreStatusSnapshot>),
     Telemetry(TelemetrySnapshot),
@@ -177,6 +212,38 @@ mod tests {
     #[test]
     fn new_ipc_variants_round_trip() {
         let requests = [
+            IpcRequest::SetAdvancedProcessorPower {
+                ac: false,
+                settings: AdvancedProcessorPowerRequest {
+                    epp_percent: Some(45),
+                    ..Default::default()
+                },
+            },
+            IpcRequest::SetBackgroundEfficiencyConfig {
+                config: BackgroundEfficiencyConfig::default(),
+            },
+            IpcRequest::RunMemoryBenchmark,
+            IpcRequest::SetAdlx3DSettings {
+                settings: Adlx3DSettings::default(),
+            },
+            IpcRequest::StartBenchmark {
+                config: BenchmarkConfig::default(),
+            },
+            IpcRequest::CancelBenchmark,
+            IpcRequest::DeleteBenchmark {
+                id: "sample".into(),
+            },
+            IpcRequest::SetBenchmarkBaseline {
+                id: "sample".into(),
+            },
+            IpcRequest::StartAutoTune {
+                config: AutoTuneConfig::default(),
+            },
+            IpcRequest::CancelAutoTune,
+            IpcRequest::ApplyAutoTuneBest {
+                save_profile_name: Some("New profile".into()),
+            },
+            IpcRequest::RollbackAutoTune,
             IpcRequest::SetOsdConfig {
                 config: OsdConfig::default(),
             },
@@ -226,7 +293,34 @@ mod tests {
             }
         );
 
+        let legacy_settings: IpcRequest = decode_json_line(
+            r#"{"cmd":"update_settings","theme":"dark","start_with_windows":false,
+                "reapply_on_resume":true,"apply_profile_on_startup":false}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            legacy_settings,
+            IpcRequest::UpdateSettings {
+                presentmon_path: None,
+                ..
+            }
+        ));
+
         let responses = [
+            IpcResponse::Status(Box::new(CoreStatusSnapshot {
+                benchmark: crate::BenchmarkSessionState {
+                    phase: crate::BenchmarkPhase::Running,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })),
+            IpcResponse::Telemetry(TelemetrySnapshot {
+                per_core_util_percent: vec![5., 25.],
+                igpu_util_percent: Some(15.),
+                gpu_telemetry_source: crate::GpuTelemetrySource::Pdh,
+                battery_rate_mw: Some(-12_500),
+                ..Default::default()
+            }),
             IpcResponse::RunningApps {
                 apps: vec![RunningAppInfo {
                     pid: 4242,

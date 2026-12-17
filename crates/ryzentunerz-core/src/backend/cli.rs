@@ -115,10 +115,34 @@ fn parse_info(text: &str) -> Result<Info, BackendError> {
             "THM VALUE CORE" => t.tctl_temp_c = v,
             "StapmTimeConst" => stapm = v,
             "SlowPPTTimeConst" => slow = v,
-            "TDC LIMIT VDD" => info.sample.limits.vrm_current_ma = parse_current_limit(value),
-            "EDC LIMIT VDD" => info.sample.limits.vrmmax_current_ma = parse_current_limit(value),
-            "TDC LIMIT SOC" => info.sample.limits.vrmsoc_current_ma = parse_current_limit(value),
-            "EDC LIMIT SOC" => info.sample.limits.vrmsocmax_current_ma = parse_current_limit(value),
+            "TDC LIMIT VDD" => {
+                let limit = parse_current_limit(value);
+                info.sample.limits.vrm_current_ma = limit;
+                t.tdc_vdd_limit_a = limit.map(|milliamps| milliamps as f32 / 1000.);
+            }
+            "EDC LIMIT VDD" => {
+                let limit = parse_current_limit(value);
+                info.sample.limits.vrmmax_current_ma = limit;
+                t.edc_vdd_limit_a = limit.map(|milliamps| milliamps as f32 / 1000.);
+            }
+            "TDC LIMIT SOC" => {
+                let limit = parse_current_limit(value);
+                info.sample.limits.vrmsoc_current_ma = limit;
+                t.tdc_soc_limit_a = limit.map(|milliamps| milliamps as f32 / 1000.);
+            }
+            "EDC LIMIT SOC" => {
+                let limit = parse_current_limit(value);
+                info.sample.limits.vrmsocmax_current_ma = limit;
+                t.edc_soc_limit_a = limit.map(|milliamps| milliamps as f32 / 1000.);
+            }
+            "TDC VALUE VDD" => t.tdc_vdd_a = v,
+            "EDC VALUE VDD" => t.edc_vdd_a = v,
+            "TDC VALUE SOC" => t.tdc_soc_a = v,
+            "EDC VALUE SOC" => t.edc_soc_a = v,
+            "STT VALUE APU" => t.apu_skin_temp_c = v,
+            "STT VALUE dGPU" | "STT VALUE DGPU" => t.dgpu_skin_temp_c = v,
+            "MEM CLK" => t.mem_clk_mhz = Some(clock_to_mhz(value)),
+            "FCLK" => t.fclk_mhz = Some(clock_to_mhz(value)),
             "STT LIMIT APU" => info.sample.limits.apu_skin_temp_c = rounded_limit(v, 1.),
             "STT LIMIT dGPU" => info.sample.limits.dgpu_skin_temp_c = rounded_limit(v, 1.),
             _ => {}

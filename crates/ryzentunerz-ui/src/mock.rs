@@ -114,6 +114,7 @@ impl MockUiBackend {
                 dc_max_processor_state: p.dc_max_state,
                 dc_max_freq_mhz: p.dc_max_freq_mhz,
                 dc_min_parked_cores_pct: p.dc_min_parked_cores_pct,
+                ..Default::default()
             },
         });
         self.state.config.profiles[0].tuning = self.tuning.clone();
@@ -400,6 +401,7 @@ impl MockUiBackend {
                 apply_profile_on_startup,
                 ryzenadj_dll_path,
                 ryzenadj_cli_path,
+                presentmon_path,
             } => {
                 c.theme = theme;
                 c.start_with_windows = start_with_windows;
@@ -407,6 +409,9 @@ impl MockUiBackend {
                 c.apply_profile_on_startup = apply_profile_on_startup;
                 c.ryzenadj_dll_path = ryzenadj_dll_path;
                 c.ryzenadj_cli_path = ryzenadj_cli_path;
+                if let Some(path) = presentmon_path {
+                    c.presentmon_path = (!path.trim().is_empty()).then_some(path);
+                }
                 "Settings saved"
             }
             SetOsdConfig { config } => {
@@ -489,6 +494,23 @@ impl MockUiBackend {
                 s.adaptive_state.current_interval_ms = imported.adaptive.base_interval_ms;
                 *c = imported;
                 "Full backup restored"
+            }
+            SetAdvancedProcessorPower { .. }
+            | SetBackgroundEfficiencyConfig { .. }
+            | RunMemoryBenchmark
+            | SetAdlx3DSettings { .. }
+            | StartBenchmark { .. }
+            | CancelBenchmark
+            | DeleteBenchmark { .. }
+            | SetBenchmarkBaseline { .. }
+            | StartAutoTune { .. }
+            | CancelAutoTune
+            | ApplyAutoTuneBest { .. }
+            | RollbackAutoTune => {
+                return Ok(IpcResponse::Error {
+                    code: "not_yet_implemented".into(),
+                    message: "This command is unavailable in the UI mock.".into(),
+                });
             }
             Shutdown => {
                 self.stopped = true;

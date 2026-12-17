@@ -211,6 +211,7 @@ fn settings_rules_and_subscription_are_session_local() {
             apply_profile_on_startup: true,
             ryzenadj_dll_path: None,
             ryzenadj_cli_path: None,
+            presentmon_path: None,
         },
     );
     ok(

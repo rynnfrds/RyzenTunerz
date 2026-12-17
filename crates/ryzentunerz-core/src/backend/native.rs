@@ -11,9 +11,10 @@ type Setter = unsafe extern "system" fn(Handle, u32) -> i32;
 // Keep the symbol spelling and its v0.19.0 ryzenadj.h signature together.
 // Resolve all required functions before creating any native state.
 macro_rules! api {
-    ($($name:ident: $ty:ty),+ $(,)?) => {
+    ($($name:ident: $ty:ty),+ ; $($optional:ident),+ $(,)?) => {
         struct Api {
             $($name: $ty,)+
+            $($optional: Option<Getter>,)+
             _library: Library,
         }
         impl Api {
@@ -37,6 +38,7 @@ macro_rules! api {
                     let library = Library::new(load_path)?;
                     Ok(Self {
                         $($name: *library.get::<$ty>(stringify!($name))?,)+
+                        $($optional: library.get::<Getter>(stringify!($optional)).ok().map(|entry| *entry),)+
                         _library: library,
                     })
                 }
@@ -137,7 +139,15 @@ api! {
     set_gfx_clk: Setter,
     set_coall: Setter,
     set_power_saving: Action,
-    set_max_performance: Action,
+    set_max_performance: Action;
+    get_vrm_current_value,
+    get_vrmmax_current_value,
+    get_vrmsoc_current_value,
+    get_vrmsocmax_current_value,
+    get_apu_skin_temp_value,
+    get_dgpu_skin_temp_value,
+    get_mem_clk,
+    get_fclk,
 }
 
 fn check(code: i32) -> Result<(), BackendError> {
@@ -236,12 +246,16 @@ impl LibRyzenAdjBackend {
                 clocks.push(ghz * 1000.);
             }
         }
+        let mhz = |getter: Option<Getter>| getter.and_then(get).map(super::clock_to_mhz);
+        let igpu_clk_mhz = get(a.get_gfx_clk);
+        let igpu_temp_c = get(a.get_gfx_temp);
         let mut sample = BackendTelemetryReadout {
             telemetry: TelemetrySnapshot {
                 tctl_temp_c: get(a.get_tctl_temp_value),
                 core_avg_clk_mhz: (!clocks.is_empty())
                     .then(|| clocks.iter().sum::<f32>() / clocks.len() as f32),
-                core_max_clk_mhz: clocks.into_iter().reduce(f32::max),
+                core_max_clk_mhz: clocks.iter().copied().reduce(f32::max),
+                per_core_clk_mhz: clocks,
                 stapm_limit_w: get(a.get_stapm_limit),
                 stapm_value_w: get(a.get_stapm_value),
                 fast_limit_w: get(a.get_fast_limit),
@@ -250,8 +264,25 @@ impl LibRyzenAdjBackend {
                 slow_value_w: get(a.get_slow_value),
                 socket_power_w: get(a.get_socket_power),
                 soc_power_w: get(a.get_soc_power),
-                igpu_clk_mhz: get(a.get_gfx_clk),
-                igpu_temp_c: get(a.get_gfx_temp),
+                igpu_clk_mhz,
+                igpu_temp_c,
+                gpu_telemetry_source: if igpu_clk_mhz.is_some() || igpu_temp_c.is_some() {
+                    ryzentunerz_common::GpuTelemetrySource::PmTable
+                } else {
+                    ryzentunerz_common::GpuTelemetrySource::None
+                },
+                tdc_vdd_a: a.get_vrm_current_value.and_then(get),
+                tdc_vdd_limit_a: get(a.get_vrm_current),
+                edc_vdd_a: a.get_vrmmax_current_value.and_then(get),
+                edc_vdd_limit_a: get(a.get_vrmmax_current),
+                tdc_soc_a: a.get_vrmsoc_current_value.and_then(get),
+                tdc_soc_limit_a: get(a.get_vrmsoc_current),
+                edc_soc_a: a.get_vrmsocmax_current_value.and_then(get),
+                edc_soc_limit_a: get(a.get_vrmsocmax_current),
+                apu_skin_temp_c: a.get_apu_skin_temp_value.and_then(get),
+                dgpu_skin_temp_c: a.get_dgpu_skin_temp_value.and_then(get),
+                mem_clk_mhz: mhz(a.get_mem_clk),
+                fclk_mhz: mhz(a.get_fclk),
                 ..Default::default()
             },
             ..Default::default()

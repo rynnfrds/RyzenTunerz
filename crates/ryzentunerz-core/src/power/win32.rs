@@ -26,6 +26,56 @@ const MAX: GUID = GUID::from_u128(0xbc5038f7_23e0_4960_96da_33abaf5935ec);
 const PROCFREQMAX: GUID = GUID::from_u128(0x75b0ae3f_bce0_45a7_8c89_c9611c25e100);
 const CPMINCORES: GUID = GUID::from_u128(0x0cc5b647_c1df_4637_891a_dec35c318583);
 
+const PERFEPP: GUID = GUID::from_u128(0x36687f9e_e3a5_4dbf_b1dc_15eb381c6863);
+const PERFINCPOL: GUID = GUID::from_u128(0x465e1f50_b610_473a_ab58_00d1077dc418);
+const PERFDECPOL: GUID = GUID::from_u128(0x40fbefc7_2e9d_4d25_a185_0cfd8574bac6);
+const PERFINCTHRESH: GUID = GUID::from_u128(0x06cadf0e_64ed_448a_8927_ce7bf90eb35d);
+const PERFDECTHRESH: GUID = GUID::from_u128(0x12a0ab44_fe28_4fa9_b3bd_4b64f44960a6);
+const PERFINCTIME: GUID = GUID::from_u128(0x984cf492_3bed_4488_a8f9_4286c97bf5aa);
+const PERFDECTIME: GUID = GUID::from_u128(0xd8edeb9b_95cf_4f95_a73c_b061973693c8);
+const CPMAXCORES: GUID = GUID::from_u128(0xea062031_0e34_4ff1_9b6d_eb1059334028);
+const CPINCPOL: GUID = GUID::from_u128(0xc7be0679_2817_4d69_9d02_519a537ed0c6);
+const CPDECPOL: GUID = GUID::from_u128(0x71021b41_c749_4d21_be74_a00f335d582b);
+const PERF_AUTONOMOUS: GUID = GUID::from_u128(0x8baa4a8a_14c6_4451_8e8b_14bdbd197537);
+
+impl ProcessorSetting {
+    fn guid(self) -> GUID {
+        match self {
+            Self::Boost => BOOST,
+            Self::Min => MIN,
+            Self::Max => MAX,
+            Self::MaxFrequency => PROCFREQMAX,
+            Self::MinUnparkedCores => CPMINCORES,
+            Self::EnergyPreference => PERFEPP,
+            Self::PerfIncreasePolicy => PERFINCPOL,
+            Self::PerfDecreasePolicy => PERFDECPOL,
+            Self::PerfIncreaseThreshold => PERFINCTHRESH,
+            Self::PerfDecreaseThreshold => PERFDECTHRESH,
+            Self::PerfIncreaseInterval => PERFINCTIME,
+            Self::PerfDecreaseInterval => PERFDECTIME,
+            Self::MaxUnparkedCores => CPMAXCORES,
+            Self::ParkingIncreasePolicy => CPINCPOL,
+            Self::ParkingDecreasePolicy => CPDECPOL,
+        }
+    }
+}
+
+pub(crate) fn battery_rate_mw() -> Option<i32> {
+    let mut battery = SYSTEM_BATTERY_STATE::default();
+    // The Windows output buffer holds a SYSTEM_BATTERY_STATE value.
+    let status = unsafe {
+        CallNtPowerInformation(
+            SystemBatteryState,
+            null(),
+            0,
+            (&raw mut battery).cast(),
+            size_of::<SYSTEM_BATTERY_STATE>() as u32,
+        )
+    };
+    (status == 0 && battery.BatteryPresent && battery.Rate != 0x8000_0000)
+        .then_some(battery.Rate as i32)
+}
+
 fn guid_text(g: &GUID) -> String {
     let tail = u64::from_be_bytes(g.data4);
     format!(
@@ -262,7 +312,7 @@ impl PowerProvider for Win32PowerProvider {
         let status = system_power_status()?;
         let ac_online = status.ACLineStatus == 1;
         let mode = Overlay::load().and_then(|overlay| overlay.current());
-        Ok(PowerState {
+        let mut state = PowerState {
             overlay_supported_on_active_plan: plan_has_balanced_personality(&plan, ac_online)
                 && mode.is_some(),
             active_power_mode: mode.unwrap_or_default(),
@@ -270,21 +320,78 @@ impl PowerProvider for Win32PowerProvider {
             active_plan_name: name,
             available_plans: available,
             ac_online,
-            battery_percent: (status.BatteryLifePercent <= 100)
+            battery_percent: (status.BatteryLifePercent <= 100 && status.BatteryFlag & 128 == 0)
                 .then_some(status.BatteryLifePercent),
             energy_saver_active: status.SystemStatusFlag == 1,
+            battery_rate_mw: battery_rate_mw(),
             ac_boost_mode: read_index(&plan, true, &BOOST).and_then(ProcessorBoostMode::from_index),
             dc_boost_mode: read_index(&plan, false, &BOOST)
                 .and_then(ProcessorBoostMode::from_index),
             ac_min_state: percentage(&plan, true, &MIN),
-            ac_max_state: percentage(&plan, true, &MAX),
             dc_min_state: percentage(&plan, false, &MIN),
+            ac_max_state: percentage(&plan, true, &MAX),
             dc_max_state: percentage(&plan, false, &MAX),
             ac_max_freq_mhz: read_index(&plan, true, &PROCFREQMAX),
             dc_max_freq_mhz: read_index(&plan, false, &PROCFREQMAX),
             ac_min_parked_cores_pct: percentage(&plan, true, &CPMINCORES),
             dc_min_parked_cores_pct: percentage(&plan, false, &CPMINCORES),
-        })
+            ac_epp_percent: percentage(&plan, true, &PERFEPP),
+            dc_epp_percent: percentage(&plan, false, &PERFEPP),
+            ac_perf_inc_policy: read_index(&plan, true, &PERFINCPOL)
+                .and_then(PerfScalingPolicy::from_index),
+            dc_perf_inc_policy: read_index(&plan, false, &PERFINCPOL)
+                .and_then(PerfScalingPolicy::from_index),
+            ac_perf_dec_policy: read_index(&plan, true, &PERFDECPOL)
+                .and_then(PerfScalingPolicy::from_index)
+                .filter(|policy| policy.to_index() <= 2),
+            dc_perf_dec_policy: read_index(&plan, false, &PERFDECPOL)
+                .and_then(PerfScalingPolicy::from_index)
+                .filter(|policy| policy.to_index() <= 2),
+            ac_perf_inc_threshold_pct: percentage(&plan, true, &PERFINCTHRESH),
+            dc_perf_inc_threshold_pct: percentage(&plan, false, &PERFINCTHRESH),
+            ac_perf_dec_threshold_pct: percentage(&plan, true, &PERFDECTHRESH),
+            dc_perf_dec_threshold_pct: percentage(&plan, false, &PERFDECTHRESH),
+            ac_perf_inc_time: read_index(&plan, true, &PERFINCTIME),
+            dc_perf_inc_time: read_index(&plan, false, &PERFINCTIME),
+            ac_perf_dec_time: read_index(&plan, true, &PERFDECTIME),
+            dc_perf_dec_time: read_index(&plan, false, &PERFDECTIME),
+            ac_max_parked_cores_pct: percentage(&plan, true, &CPMAXCORES),
+            dc_max_parked_cores_pct: percentage(&plan, false, &CPMAXCORES),
+            ac_core_parking_inc_policy: read_index(&plan, true, &CPINCPOL)
+                .and_then(CoreParkingPolicy::from_index),
+            dc_core_parking_inc_policy: read_index(&plan, false, &CPINCPOL)
+                .and_then(CoreParkingPolicy::from_index),
+            ac_core_parking_dec_policy: read_index(&plan, true, &CPDECPOL)
+                .and_then(CoreParkingPolicy::from_index),
+            dc_core_parking_dec_policy: read_index(&plan, false, &CPDECPOL)
+                .and_then(CoreParkingPolicy::from_index),
+            ..Default::default()
+        };
+        let autonomous =
+            read_index(&plan, ac_online, &PERF_AUTONOMOUS).and_then(|index| match index {
+                0 => Some(false),
+                1 => Some(true),
+                _ => None,
+            });
+        state.windows_capabilities = WindowsPowerCapabilities {
+            epp: state.ac_epp_percent.is_some() || state.dc_epp_percent.is_some(),
+            boost_mode: state.ac_boost_mode.is_some() || state.dc_boost_mode.is_some(),
+            min_max_state: (state.ac_min_state.is_some() || state.dc_min_state.is_some()) && (state.ac_max_state.is_some() || state.dc_max_state.is_some()),
+            max_freq: state.ac_max_freq_mhz.is_some() || state.dc_max_freq_mhz.is_some(),
+            core_parking_min: state.ac_min_parked_cores_pct.is_some() || state.dc_min_parked_cores_pct.is_some(),
+            core_parking_max: state.ac_max_parked_cores_pct.is_some() || state.dc_max_parked_cores_pct.is_some(),
+            core_parking_policies: (state.ac_core_parking_inc_policy.is_some() || state.dc_core_parking_inc_policy.is_some()) && (state.ac_core_parking_dec_policy.is_some() || state.dc_core_parking_dec_policy.is_some()),
+            perf_policies: (state.ac_perf_inc_policy.is_some() || state.dc_perf_inc_policy.is_some()) && (state.ac_perf_dec_policy.is_some() || state.dc_perf_dec_policy.is_some()),
+            perf_thresholds: (state.ac_perf_inc_threshold_pct.is_some() || state.dc_perf_inc_threshold_pct.is_some()) && (state.ac_perf_dec_threshold_pct.is_some() || state.dc_perf_dec_threshold_pct.is_some()),
+            perf_intervals: (state.ac_perf_inc_time.is_some() || state.dc_perf_inc_time.is_some()) && (state.ac_perf_dec_time.is_some() || state.dc_perf_dec_time.is_some()),
+            autonomous_cppc_enabled: autonomous,
+            cppc_explanation: match autonomous {
+                Some(true) => "Autonomous CPPC is enabled on the active power source. Hardware selects performance within Windows policy.",
+                Some(false) => "Autonomous CPPC is disabled on the active power source.",
+                None => "The active plan does not expose autonomous CPPC status for this power source.",
+            }.into(),
+        };
+        Ok(state)
     }
 
     fn plan_supports_overlay(&self, guid: &str, ac_online: bool) -> bool {
@@ -309,47 +416,127 @@ impl PowerProvider for Win32PowerProvider {
     fn set_processor_settings(
         &mut self,
         ac: bool,
-        boost: Option<ProcessorBoostMode>,
-        min: Option<u8>,
-        max: Option<u8>,
+        boost_mode: Option<ProcessorBoostMode>,
+        min_state: Option<u8>,
+        max_state: Option<u8>,
         max_freq_mhz: Option<u32>,
         min_parked_cores_pct: Option<u8>,
     ) -> Result<(), PowerError> {
-        let settings = [
-            (&BOOST, boost.map(ProcessorBoostMode::to_index)),
-            (&MIN, min.map(u32::from)),
-            (&MAX, max.map(u32::from)),
-            (&PROCFREQMAX, max_freq_mhz),
-            (&CPMINCORES, min_parked_cores_pct.map(u32::from)),
-        ];
-        if settings.iter().all(|(_, value)| value.is_none()) {
-            return Ok(());
+        let req = AdvancedProcessorPowerRequest {
+            boost_mode,
+            min_state,
+            max_state,
+            max_freq_mhz,
+            min_parked_cores_pct,
+            ..Default::default()
+        };
+        let entries = self.apply_advanced_processor_settings(ac, &req)?;
+        if let Some(entry) = entries.iter().find(|entry| {
+            matches!(
+                entry.status,
+                ApplyParamStatus::Unsupported | ApplyParamStatus::Failed
+            )
+        }) {
+            return Err(PowerError::ProcessorUpdate(
+                entry.name.clone(),
+                entry.detail.clone().unwrap_or_default(),
+            ));
         }
-        validate_processor_limits(max_freq_mhz, min_parked_cores_pct)?;
+        Ok(())
+    }
+
+    fn apply_advanced_processor_settings(
+        &mut self,
+        ac: bool,
+        req: &AdvancedProcessorPowerRequest,
+    ) -> Result<Vec<ParamReadback>, PowerError> {
+        validate_advanced_request(req)?;
+        if processor_indices(req).next().is_none() {
+            return Ok(Vec::new());
+        }
         let plan = active_plan()?;
-        validate(
-            min.or_else(|| percentage(&plan, ac, &MIN)),
-            max.or_else(|| percentage(&plan, ac, &MAX)),
-        )?;
+        if req.min_state.is_some() || req.max_state.is_some() {
+            validate(
+                req.min_state.or_else(|| percentage(&plan, ac, &MIN)),
+                req.max_state.or_else(|| percentage(&plan, ac, &MAX)),
+            )?;
+        }
+        if req.min_parked_cores_pct.is_some() || req.max_parked_cores_pct.is_some() {
+            let min = req
+                .min_parked_cores_pct
+                .or_else(|| percentage(&plan, ac, &CPMINCORES));
+            let max = req
+                .max_parked_cores_pct
+                .or_else(|| percentage(&plan, ac, &CPMAXCORES));
+            if min.unwrap_or(0) > max.unwrap_or(100) {
+                return Err(PowerError::InvalidCoreParking);
+            }
+        }
+
         let write = if ac {
             PowerWriteACValueIndex
         } else {
             PowerWriteDCValueIndex
         };
-        for (setting, value) in settings {
-            if let Some(index) = value {
-                let result = unsafe { write(null_mut(), &plan, &PROCESSOR, setting, index) };
-                check(
-                    if ac {
-                        "PowerWriteACValueIndex"
-                    } else {
-                        "PowerWriteDCValueIndex"
-                    },
-                    result,
-                )?;
+        let mut entries = Vec::new();
+        let mut written = Vec::new();
+        for (setting, requested) in processor_indices(req) {
+            let guid = setting.guid();
+            let Some(previous) = read_index(&plan, ac, &guid) else {
+                entries.push(readback(ac, setting, requested, None, ApplyParamStatus::Unsupported,
+                    Some("The active plan does not expose this setting for the requested power source".into())));
+                continue;
+            };
+            if requested == previous {
+                entries.push(verified_readback(ac, setting, requested, Some(previous)));
+                continue;
+            }
+            let status = unsafe { write(null_mut(), &plan, &PROCESSOR, &guid, requested) };
+            if let Err(err) = check("PowerWriteValueIndex", status) {
+                entries.push(readback(
+                    ac,
+                    setting,
+                    requested,
+                    Some(previous),
+                    ApplyParamStatus::Failed,
+                    Some(err.to_string()),
+                ));
+            } else {
+                written.push((setting, requested, previous));
             }
         }
-        activate(&plan)
+        if written.is_empty() {
+            return Ok(entries);
+        }
+        if let Err(err) = activate(&plan) {
+            for (setting, requested, previous) in written {
+                let guid = setting.guid();
+                let rollback = unsafe { write(null_mut(), &plan, &PROCESSOR, &guid, previous) };
+                let detail = if rollback == 0 {
+                    err.to_string()
+                } else {
+                    format!("{err}. Restoring the previous index returned Windows error {rollback}")
+                };
+                entries.push(readback(
+                    ac,
+                    setting,
+                    requested,
+                    read_index(&plan, ac, &guid),
+                    ApplyParamStatus::Failed,
+                    Some(detail),
+                ));
+            }
+            return Ok(entries);
+        }
+        for (setting, requested, _) in written {
+            entries.push(verified_readback(
+                ac,
+                setting,
+                requested,
+                read_index(&plan, ac, &setting.guid()),
+            ));
+        }
+        Ok(entries)
     }
 }
 

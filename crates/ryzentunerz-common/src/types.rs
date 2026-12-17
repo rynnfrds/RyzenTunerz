@@ -225,6 +225,10 @@ pub struct HardwareInfo {
     pub bios_if_ver: Option<i32>,
     pub gpus: Vec<GpuAdapterInfo>,
     pub has_dgpu: bool,
+    #[serde(default)]
+    pub topology: Option<CpuTopologyInfo>,
+    #[serde(default)]
+    pub gpu_pci_device_ids: Vec<String>,
 }
 
 impl Default for HardwareInfo {
@@ -242,6 +246,8 @@ impl Default for HardwareInfo {
             bios_if_ver: None,
             gpus: Vec::new(),
             has_dgpu: false,
+            topology: None,
+            gpu_pci_device_ids: Vec::new(),
         }
     }
 }
@@ -269,6 +275,28 @@ pub struct Capabilities {
     pub windows_power_plan: bool,
     pub windows_power_mode: bool,
     pub notes: Vec<String>,
+    #[serde(default)]
+    pub epp: bool,
+    #[serde(default)]
+    pub perf_scaling_policies: bool,
+    #[serde(default)]
+    pub core_parking_policies: bool,
+    #[serde(default)]
+    pub adlx_available: bool,
+    #[serde(default)]
+    pub adlx_telemetry: bool,
+    #[serde(default)]
+    pub adlx_3d_settings: bool,
+    #[serde(default)]
+    pub adlx_gpu_tuning: bool,
+    #[serde(default)]
+    pub presentmon_available: bool,
+    #[serde(default)]
+    pub etw_capture_available: bool,
+    #[serde(default)]
+    pub fan_telemetry: bool,
+    #[serde(default)]
+    pub fan_control: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -425,6 +453,47 @@ pub struct WindowsPowerConfig {
     pub dc_max_freq_mhz: Option<u32>,
     /// `CPMINCORES` percentage on DC (`0..=100`, `100` = core parking disabled).
     pub dc_min_parked_cores_pct: Option<u8>,
+    #[serde(default)]
+    pub epp_percent: Option<u8>,
+    #[serde(default)]
+    pub perf_inc_policy: Option<PerfScalingPolicy>,
+    #[serde(default)]
+    pub perf_dec_policy: Option<PerfScalingPolicy>,
+    #[serde(default)]
+    pub perf_inc_threshold_pct: Option<u8>,
+    #[serde(default)]
+    pub perf_dec_threshold_pct: Option<u8>,
+    #[serde(default)]
+    pub perf_inc_time: Option<u32>,
+    #[serde(default)]
+    pub perf_dec_time: Option<u32>,
+    /// `CPMAXCORES` maximum percentage of logical cores Windows can keep unparked.
+    #[serde(default)]
+    pub max_parked_cores_pct: Option<u8>,
+    #[serde(default)]
+    pub core_parking_inc_policy: Option<CoreParkingPolicy>,
+    #[serde(default)]
+    pub core_parking_dec_policy: Option<CoreParkingPolicy>,
+    #[serde(default)]
+    pub dc_epp_percent: Option<u8>,
+    #[serde(default)]
+    pub dc_perf_inc_policy: Option<PerfScalingPolicy>,
+    #[serde(default)]
+    pub dc_perf_dec_policy: Option<PerfScalingPolicy>,
+    #[serde(default)]
+    pub dc_perf_inc_threshold_pct: Option<u8>,
+    #[serde(default)]
+    pub dc_perf_dec_threshold_pct: Option<u8>,
+    #[serde(default)]
+    pub dc_perf_inc_time: Option<u32>,
+    #[serde(default)]
+    pub dc_perf_dec_time: Option<u32>,
+    #[serde(default)]
+    pub dc_max_parked_cores_pct: Option<u8>,
+    #[serde(default)]
+    pub dc_core_parking_inc_policy: Option<CoreParkingPolicy>,
+    #[serde(default)]
+    pub dc_core_parking_dec_policy: Option<CoreParkingPolicy>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -448,6 +517,51 @@ pub struct PowerState {
     pub dc_max_freq_mhz: Option<u32>,
     pub ac_min_parked_cores_pct: Option<u8>,
     pub dc_min_parked_cores_pct: Option<u8>,
+    #[serde(default)]
+    pub ac_epp_percent: Option<u8>,
+    #[serde(default)]
+    pub ac_perf_inc_policy: Option<PerfScalingPolicy>,
+    #[serde(default)]
+    pub ac_perf_dec_policy: Option<PerfScalingPolicy>,
+    #[serde(default)]
+    pub ac_perf_inc_threshold_pct: Option<u8>,
+    #[serde(default)]
+    pub ac_perf_dec_threshold_pct: Option<u8>,
+    #[serde(default)]
+    pub ac_perf_inc_time: Option<u32>,
+    #[serde(default)]
+    pub ac_perf_dec_time: Option<u32>,
+    #[serde(default)]
+    pub ac_max_parked_cores_pct: Option<u8>,
+    #[serde(default)]
+    pub ac_core_parking_inc_policy: Option<CoreParkingPolicy>,
+    #[serde(default)]
+    pub ac_core_parking_dec_policy: Option<CoreParkingPolicy>,
+    #[serde(default)]
+    pub dc_epp_percent: Option<u8>,
+    #[serde(default)]
+    pub dc_perf_inc_policy: Option<PerfScalingPolicy>,
+    #[serde(default)]
+    pub dc_perf_dec_policy: Option<PerfScalingPolicy>,
+    #[serde(default)]
+    pub dc_perf_inc_threshold_pct: Option<u8>,
+    #[serde(default)]
+    pub dc_perf_dec_threshold_pct: Option<u8>,
+    #[serde(default)]
+    pub dc_perf_inc_time: Option<u32>,
+    #[serde(default)]
+    pub dc_perf_dec_time: Option<u32>,
+    #[serde(default)]
+    pub dc_max_parked_cores_pct: Option<u8>,
+    #[serde(default)]
+    pub dc_core_parking_inc_policy: Option<CoreParkingPolicy>,
+    #[serde(default)]
+    pub dc_core_parking_dec_policy: Option<CoreParkingPolicy>,
+    #[serde(default)]
+    pub windows_capabilities: WindowsPowerCapabilities,
+    /// Positive while charging, negative while discharging.
+    #[serde(default)]
+    pub battery_rate_mw: Option<i32>,
 }
 
 impl Default for PowerState {
@@ -471,6 +585,28 @@ impl Default for PowerState {
             dc_max_freq_mhz: None,
             ac_min_parked_cores_pct: None,
             dc_min_parked_cores_pct: None,
+            ac_epp_percent: None,
+            ac_perf_inc_policy: None,
+            ac_perf_dec_policy: None,
+            ac_perf_inc_threshold_pct: None,
+            ac_perf_dec_threshold_pct: None,
+            ac_perf_inc_time: None,
+            ac_perf_dec_time: None,
+            ac_max_parked_cores_pct: None,
+            ac_core_parking_inc_policy: None,
+            ac_core_parking_dec_policy: None,
+            dc_epp_percent: None,
+            dc_perf_inc_policy: None,
+            dc_perf_dec_policy: None,
+            dc_perf_inc_threshold_pct: None,
+            dc_perf_dec_threshold_pct: None,
+            dc_perf_inc_time: None,
+            dc_perf_dec_time: None,
+            dc_max_parked_cores_pct: None,
+            dc_core_parking_inc_policy: None,
+            dc_core_parking_dec_policy: None,
+            windows_capabilities: Default::default(),
+            battery_rate_mw: None,
         }
     }
 }
@@ -653,6 +789,26 @@ pub struct AdaptiveConfig {
     pub step_mw: u32,
     pub min_stapm_mw: u32,
     pub max_stapm_mw: u32,
+    #[serde(default)]
+    pub strategy: AdaptiveStrategy,
+    #[serde(default)]
+    pub igpu_balance_enabled: bool,
+    #[serde(default)]
+    pub allow_epp_adaptation: bool,
+    #[serde(default)]
+    pub allow_boost_adaptation: bool,
+    #[serde(default = "default_observation_window_samples")]
+    pub observation_window_samples: u32,
+    #[serde(default = "default_ema_alpha")]
+    pub ema_alpha: f32,
+}
+
+fn default_observation_window_samples() -> u32 {
+    12
+}
+
+fn default_ema_alpha() -> f32 {
+    0.25
 }
 
 impl Default for AdaptiveConfig {
@@ -674,6 +830,12 @@ impl Default for AdaptiveConfig {
             step_mw: 2_500,
             min_stapm_mw: 15_000,
             max_stapm_mw: 54_000,
+            strategy: Default::default(),
+            igpu_balance_enabled: false,
+            allow_epp_adaptation: false,
+            allow_boost_adaptation: false,
+            observation_window_samples: default_observation_window_samples(),
+            ema_alpha: default_ema_alpha(),
         }
     }
 }
@@ -686,7 +848,8 @@ pub struct AdaptiveDecisionEntry {
     pub target_stapm_mw: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct AdaptiveState {
     pub active: bool,
     pub current_interval_ms: u64,
@@ -694,6 +857,22 @@ pub struct AdaptiveState {
     pub last_reason: String,
     pub last_adjustment_unix_ms: Option<u64>,
     pub recent_decisions: Vec<AdaptiveDecisionEntry>,
+    #[serde(default)]
+    pub workload: WorkloadClass,
+    #[serde(default)]
+    pub strategy: AdaptiveStrategy,
+    #[serde(default)]
+    pub confidence: f32,
+    #[serde(default)]
+    pub cooldown_remaining_ms: u64,
+    #[serde(default)]
+    pub current_adjustment: Option<String>,
+    #[serde(default)]
+    pub previous_adjustment: Option<String>,
+    #[serde(default)]
+    pub decision_reason: String,
+    #[serde(default)]
+    pub igpu_power_headroom_active: bool,
 }
 
 /// Windows scheduling priority boost applied only while a matching foreground app owns focus.
@@ -724,6 +903,14 @@ pub struct AppBoostOptions {
     pub process_priority: AppProcessPriority,
     pub disable_core_parking: bool,
     pub high_precision_timer: bool,
+    #[serde(default)]
+    pub qos_mode: ProcessQosMode,
+    #[serde(default)]
+    pub affinity_policy: CpuAffinityPolicy,
+    #[serde(default)]
+    pub custom_affinity_mask: Option<u64>,
+    #[serde(default)]
+    pub use_cpu_sets: bool,
 }
 
 impl AppBoostOptions {
@@ -805,6 +992,59 @@ pub struct TelemetrySnapshot {
     pub ac_online: bool,
     pub battery_percent: Option<u8>,
     pub source: TelemetrySource,
+    #[serde(default)]
+    pub per_core_util_percent: Vec<f32>,
+    #[serde(default)]
+    pub per_core_clk_mhz: Vec<f32>,
+    #[serde(default)]
+    pub igpu_util_percent: Option<f32>,
+    #[serde(default)]
+    pub igpu_power_w: Option<f32>,
+    #[serde(default)]
+    pub igpu_vram_used_mb: Option<f32>,
+    #[serde(default)]
+    pub gpu_busy_ms: Option<f32>,
+    #[serde(default)]
+    pub tdc_vdd_a: Option<f32>,
+    #[serde(default)]
+    pub tdc_vdd_limit_a: Option<f32>,
+    #[serde(default)]
+    pub edc_vdd_a: Option<f32>,
+    #[serde(default)]
+    pub edc_vdd_limit_a: Option<f32>,
+    #[serde(default)]
+    pub tdc_soc_a: Option<f32>,
+    #[serde(default)]
+    pub tdc_soc_limit_a: Option<f32>,
+    #[serde(default)]
+    pub edc_soc_a: Option<f32>,
+    #[serde(default)]
+    pub edc_soc_limit_a: Option<f32>,
+    #[serde(default)]
+    pub apu_skin_temp_c: Option<f32>,
+    #[serde(default)]
+    pub dgpu_skin_temp_c: Option<f32>,
+    #[serde(default)]
+    pub mem_clk_mhz: Option<f32>,
+    #[serde(default)]
+    pub fclk_mhz: Option<f32>,
+    #[serde(default)]
+    pub memory_used_mb: Option<u64>,
+    #[serde(default)]
+    pub memory_available_mb: Option<u64>,
+    #[serde(default)]
+    pub memory_pressure_percent: Option<f32>,
+    /// Positive while charging, negative while discharging.
+    #[serde(default)]
+    pub battery_rate_mw: Option<i32>,
+    #[serde(default)]
+    pub fps: Option<f32>,
+    #[serde(default)]
+    pub frametime_ms: Option<f32>,
+    #[serde(default)]
+    pub low_1pct_fps: Option<f32>,
+    #[serde(default)]
+    pub gpu_telemetry_source: GpuTelemetrySource,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1025,6 +1265,10 @@ pub struct RyzenTunerzConfig {
     pub profiles: Vec<Profile>,
     pub app_rules: Vec<AppRule>,
     pub oem_snapshot: Option<OemSnapshot>,
+    #[serde(default)]
+    pub presentmon_path: Option<String>,
+    #[serde(default)]
+    pub background_efficiency: BackgroundEfficiencyConfig,
 }
 
 impl Default for RyzenTunerzConfig {
@@ -1047,6 +1291,8 @@ impl Default for RyzenTunerzConfig {
             profiles: Vec::new(),
             app_rules: Vec::new(),
             oem_snapshot: None,
+            presentmon_path: None,
+            background_efficiency: Default::default(),
         }
     }
 }
@@ -1086,6 +1332,520 @@ pub struct CoreStatusSnapshot {
     pub osd_status: OsdStatus,
     pub config: RyzenTunerzConfig,
     pub recent_events: Vec<EventLogEntry>,
+    #[serde(default)]
+    pub diagnostics: DiagnosticsSummary,
+    #[serde(default)]
+    pub memory: MemoryDiagnostics,
+    #[serde(default)]
+    pub cooling: CoolingStatus,
+    #[serde(default)]
+    pub adlx: AdlxStatus,
+    #[serde(default)]
+    pub benchmark: BenchmarkSessionState,
+    #[serde(default)]
+    pub benchmark_history: Vec<BenchmarkRecord>,
+    #[serde(default)]
+    pub autotune: AutoTuneState,
+    #[serde(default)]
+    pub last_memory_benchmark: Option<MemoryBandwidthResult>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuTelemetrySource {
+    #[default]
+    None,
+    PmTable,
+    Adlx,
+    Pdh,
+    AdlxAndPmTable,
+    Mock,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PerfScalingPolicy {
+    #[default]
+    Ideal,
+    Single,
+    Rocket,
+    IdealAggressive,
+}
+
+impl PerfScalingPolicy {
+    pub fn to_index(self) -> u32 {
+        self as u32
+    }
+
+    pub fn from_index(index: u32) -> Option<Self> {
+        match index {
+            0 => Some(Self::Ideal),
+            1 => Some(Self::Single),
+            2 => Some(Self::Rocket),
+            3 => Some(Self::IdealAggressive),
+            _ => None,
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Ideal => "Ideal",
+            Self::Single => "Single",
+            Self::Rocket => "Rocket",
+            Self::IdealAggressive => "Ideal Aggressive",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CoreParkingPolicy {
+    #[default]
+    Ideal,
+    Single,
+    Rocket,
+}
+
+impl CoreParkingPolicy {
+    pub fn to_index(self) -> u32 {
+        self as u32
+    }
+
+    pub fn from_index(index: u32) -> Option<Self> {
+        match index {
+            0 => Some(Self::Ideal),
+            1 => Some(Self::Single),
+            2 => Some(Self::Rocket),
+            _ => None,
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Ideal => "Ideal",
+            Self::Single => "Single",
+            Self::Rocket => "Rocket",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkloadClass {
+    Idle,
+    Light,
+    CpuBound,
+    GpuBound,
+    Mixed,
+    ThermalConstrained,
+    PowerConstrained,
+    #[default]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AdaptiveStrategy {
+    #[default]
+    Balanced,
+    PreferGpu,
+    PreferCpu,
+    QuietThermal,
+    BatterySaver,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BottleneckKind {
+    CpuBottleneck,
+    GpuBottleneck,
+    MemoryBandwidth,
+    ThermalThrottling,
+    PowerLimit,
+    CurrentLimit,
+    FramePacing,
+    BackgroundCpuActivity,
+    Balanced,
+    #[default]
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticConfidence {
+    #[default]
+    Low,
+    Medium,
+    High,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessQosMode {
+    #[default]
+    Unchanged,
+    HighQos,
+    EcoQos,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CpuAffinityPolicy {
+    #[default]
+    Unchanged,
+    PreferPhysicalCores,
+    CustomMask,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BenchmarkCaptureBackend {
+    #[default]
+    PresentMon,
+    NativeEtw,
+    Mock,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BenchmarkPhase {
+    #[default]
+    Idle,
+    Running,
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoTuneObjective {
+    MaxFps,
+    StableFrametime,
+    Best1PctLow,
+    PerfPerWatt,
+    LowerTemp,
+    #[default]
+    BalancedGaming,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct WindowsPowerCapabilities {
+    pub epp: bool,
+    pub boost_mode: bool,
+    pub min_max_state: bool,
+    pub max_freq: bool,
+    pub core_parking_min: bool,
+    pub core_parking_max: bool,
+    pub core_parking_policies: bool,
+    pub perf_policies: bool,
+    pub perf_thresholds: bool,
+    pub perf_intervals: bool,
+    pub autonomous_cppc_enabled: Option<bool>,
+    pub cppc_explanation: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct CpuTopologyInfo {
+    pub physical_cores: u32,
+    pub logical_cores: u32,
+    pub smt_enabled: bool,
+    pub package_count: u32,
+    pub numa_nodes: u32,
+    pub l3_cache_groups: u32,
+    pub primary_core_logical_ids: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct MemoryModuleInfo {
+    pub slot: String,
+    pub bank_label: String,
+    pub manufacturer: String,
+    pub part_number: String,
+    pub capacity_bytes: u64,
+    pub configured_speed_mts: Option<u32>,
+    pub rated_speed_mts: Option<u32>,
+    pub data_width_bits: Option<u32>,
+    pub total_width_bits: Option<u32>,
+    pub technology: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct MemoryDiagnostics {
+    pub installed_ram_mb: u64,
+    pub usable_ram_mb: u64,
+    pub available_ram_mb: u64,
+    pub used_ram_mb: u64,
+    pub memory_pressure_percent: f32,
+    pub uma_reserved_mb: Option<u64>,
+    pub technology: String,
+    pub configured_speed_mts: Option<u32>,
+    pub effective_transfer_mts: Option<u32>,
+    pub populated_slots: u32,
+    pub total_slots: Option<u32>,
+    pub aggregate_bus_width_bits: Option<u32>,
+    pub topology_note: String,
+    pub theoretical_peak_gbps: Option<f32>,
+    pub bandwidth_limitation_note: String,
+    pub modules: Vec<MemoryModuleInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct MemoryBandwidthResult {
+    pub measured_at_unix_ms: u64,
+    pub buffer_size_mb: u64,
+    pub read_gbps: f32,
+    pub copy_gbps: f32,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ChassisInfo {
+    pub manufacturer: String,
+    pub model: String,
+    pub bios_version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct CoolingStatus {
+    pub chassis: Option<ChassisInfo>,
+    pub fan_rpm: Option<u32>,
+    pub fan_percent: Option<f32>,
+    pub fan_telemetry_supported: bool,
+    pub fan_control_supported: bool,
+    pub fan_telemetry_source: Option<String>,
+    pub explanation: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct BottleneckDiagnostic {
+    pub kind: BottleneckKind,
+    pub confidence: DiagnosticConfidence,
+    pub confidence_score: f32,
+    pub summary: String,
+    pub supporting_measurements: Vec<String>,
+    pub observation_period_s: f32,
+    pub suggested_action: String,
+    pub auto_applicable: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct DiagnosticsSummary {
+    pub primary: Option<BottleneckDiagnostic>,
+    pub findings: Vec<BottleneckDiagnostic>,
+    pub updated_at_unix_ms: u64,
+    pub sample_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct BackgroundEfficiencyConfig {
+    pub enabled: bool,
+    pub apply_below_normal_priority: bool,
+    pub target_exes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AdlxCapabilities {
+    pub gpu_metrics: bool,
+    pub gpu_usage: bool,
+    pub gpu_clock: bool,
+    pub gpu_temp: bool,
+    pub gpu_hotspot_temp: bool,
+    pub gpu_power: bool,
+    pub gpu_vram: bool,
+    pub fan_speed: bool,
+    pub anti_lag: bool,
+    pub radeon_boost: bool,
+    pub radeon_chill: bool,
+    pub frtc: bool,
+    pub image_sharpening: bool,
+    pub gpu_tuning: bool,
+    pub vram_tuning: bool,
+    pub fan_control: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Adlx3DSettings {
+    pub anti_lag: Option<bool>,
+    pub radeon_boost: Option<bool>,
+    pub radeon_boost_min_res_pct: Option<u32>,
+    pub radeon_chill: Option<bool>,
+    pub chill_min_fps: Option<u32>,
+    pub chill_max_fps: Option<u32>,
+    pub frtc_enabled: Option<bool>,
+    pub frtc_fps: Option<u32>,
+    pub image_sharpening: Option<bool>,
+    pub sharpening_pct: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AdlxGpuState {
+    pub gpu_name: String,
+    pub driver_version: Option<String>,
+    pub is_apu: bool,
+    pub usage_percent: Option<f32>,
+    pub clock_mhz: Option<f32>,
+    pub temp_c: Option<f32>,
+    pub hotspot_temp_c: Option<f32>,
+    pub power_w: Option<f32>,
+    pub vram_used_mb: Option<f32>,
+    pub fan_rpm: Option<u32>,
+    pub settings_3d: Adlx3DSettings,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AdlxStatus {
+    pub available: bool,
+    pub initialized: bool,
+    pub dll_path: Option<String>,
+    pub error: Option<String>,
+    pub capabilities: AdlxCapabilities,
+    pub gpu: Option<AdlxGpuState>,
+    pub unsupported_notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct BenchmarkConfig {
+    pub target_pid: Option<u32>,
+    pub target_exe: String,
+    pub duration_s: u32,
+    pub notes: String,
+    pub prefer_presentmon: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct BenchmarkMetadata {
+    pub cpu_brand: String,
+    pub family: RyzenFamily,
+    pub profile_id: String,
+    pub profile_name: String,
+    pub ac_online: bool,
+    pub capture_backend: BenchmarkCaptureBackend,
+    pub target_exe: String,
+    pub duration_s: u32,
+    pub notes: String,
+    pub recorded_at_unix_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct BenchmarkMetrics {
+    pub frame_count: u64,
+    pub avg_fps: f32,
+    pub low_1pct_fps: f32,
+    pub low_0_1pct_fps: Option<f32>,
+    pub frametime_p50_ms: f32,
+    pub frametime_p95_ms: f32,
+    pub frametime_p99_ms: f32,
+    pub frametime_stddev_ms: f32,
+    pub stutter_count: u32,
+    pub stutter_definition: String,
+    pub avg_power_w: Option<f32>,
+    pub peak_power_w: Option<f32>,
+    pub avg_cpu_temp_c: Option<f32>,
+    pub peak_cpu_temp_c: Option<f32>,
+    pub avg_gpu_temp_c: Option<f32>,
+    pub peak_gpu_temp_c: Option<f32>,
+    pub fps_per_watt: Option<f32>,
+    pub avg_gpu_busy_ms: Option<f32>,
+    pub frametime_samples_ms: Vec<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct BenchmarkRecord {
+    pub id: String,
+    pub label: String,
+    pub metadata: BenchmarkMetadata,
+    pub metrics: BenchmarkMetrics,
+    pub is_baseline: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct BenchmarkSessionState {
+    pub phase: BenchmarkPhase,
+    pub config: Option<BenchmarkConfig>,
+    pub elapsed_s: f32,
+    pub frames_captured: u64,
+    pub live_fps: Option<f32>,
+    pub status_message: String,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AutoTuneConfig {
+    pub objective: AutoTuneObjective,
+    pub target_pid: Option<u32>,
+    pub target_exe: String,
+    pub step_duration_s: u32,
+    pub min_improvement_pct: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AutoTuneCandidateResult {
+    pub index: u32,
+    pub name: String,
+    pub tuning: TuningParams,
+    pub windows_power: WindowsPowerConfig,
+    pub metrics: Option<BenchmarkMetrics>,
+    pub score: f64,
+    pub delta_vs_baseline_pct: f64,
+    pub accepted: bool,
+    pub rejection_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AutoTuneState {
+    pub phase: BenchmarkPhase,
+    pub config: Option<AutoTuneConfig>,
+    pub current_step: u32,
+    pub total_steps: u32,
+    pub current_candidate_name: String,
+    pub baseline: Option<BenchmarkRecord>,
+    pub candidates: Vec<AutoTuneCandidateResult>,
+    pub best_candidate_index: Option<u32>,
+    pub status_message: String,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AdvancedProcessorPowerRequest {
+    pub boost_mode: Option<ProcessorBoostMode>,
+    pub min_state: Option<u8>,
+    pub max_state: Option<u8>,
+    pub max_freq_mhz: Option<u32>,
+    pub min_parked_cores_pct: Option<u8>,
+    pub epp_percent: Option<u8>,
+    pub perf_inc_policy: Option<PerfScalingPolicy>,
+    pub perf_dec_policy: Option<PerfScalingPolicy>,
+    pub perf_inc_threshold_pct: Option<u8>,
+    pub perf_dec_threshold_pct: Option<u8>,
+    pub perf_inc_time: Option<u32>,
+    pub perf_dec_time: Option<u32>,
+    pub max_parked_cores_pct: Option<u8>,
+    pub core_parking_inc_policy: Option<CoreParkingPolicy>,
+    pub core_parking_dec_policy: Option<CoreParkingPolicy>,
 }
 
 #[cfg(test)]
@@ -1147,6 +1907,110 @@ mod tests {
 
         let ov: ActiveAppOverride = serde_json::from_str(r#"{"rule_id":"g1"}"#).unwrap();
         assert!(!ov.boost_applied);
+    }
+
+    #[test]
+    fn legacy_toml_and_current_config_preserve_processor_settings() {
+        let legacy = r#"
+            schema_version = 1
+            active_profile_id = "balanced"
+
+            [adaptive]
+            enabled = true
+
+            [[profiles]]
+            id = "balanced"
+
+            [profiles.windows_power]
+            min_processor_state = 10
+            dc_max_processor_state = 75
+
+            [[app_rules]]
+            id = "game"
+            [app_rules.boost]
+            high_precision_timer = true
+        "#;
+        let mut config: RyzenTunerzConfig = toml::from_str(legacy).unwrap();
+        assert_eq!(config.schema_version, 1);
+        assert_eq!(config.presentmon_path, None);
+        assert_eq!(
+            config.background_efficiency,
+            BackgroundEfficiencyConfig::default()
+        );
+        assert_eq!(
+            config.adaptive,
+            AdaptiveConfig {
+                enabled: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            config.profiles[0].windows_power.min_processor_state,
+            Some(10)
+        );
+        assert_eq!(
+            config.profiles[0].windows_power.dc_max_processor_state,
+            Some(75)
+        );
+        assert_eq!(config.profiles[0].windows_power.epp_percent, None);
+        assert!(config.app_rules[0].boost.high_precision_timer);
+        assert_eq!(
+            config.app_rules[0].boost.qos_mode,
+            ProcessQosMode::Unchanged
+        );
+
+        config.presentmon_path = Some(r"C:\Tools\PresentMon.exe".into());
+        config.profiles[0].windows_power.epp_percent = Some(25);
+        config.profiles[0].windows_power.dc_epp_percent = Some(80);
+        config.profiles[0].windows_power.perf_inc_policy = Some(PerfScalingPolicy::IdealAggressive);
+        config.profiles[0].windows_power.dc_core_parking_dec_policy =
+            Some(CoreParkingPolicy::Single);
+        assert_eq!(
+            toml::from_str::<RyzenTunerzConfig>(&toml::to_string(&config).unwrap()).unwrap(),
+            config
+        );
+        assert_eq!(
+            serde_json::from_str::<RyzenTunerzConfig>(&serde_json::to_string(&config).unwrap())
+                .unwrap(),
+            config
+        );
+    }
+
+    #[test]
+    fn legacy_status_defaults_new_telemetry_and_diagnostics() {
+        let mut value = serde_json::to_value(CoreStatusSnapshot {
+            telemetry: Some(TelemetrySnapshot::default()),
+            ..Default::default()
+        })
+        .unwrap();
+        let telemetry = value["telemetry"].as_object_mut().unwrap();
+        telemetry.retain(|key, _| {
+            matches!(
+                key.as_str(),
+                "timestamp_unix_ms" | "cpu_util_percent" | "ac_online" | "source"
+            )
+        });
+        let hardware = value["hardware"].as_object_mut().unwrap();
+        hardware.remove("topology");
+        hardware.remove("gpu_pci_device_ids");
+        for key in [
+            "diagnostics",
+            "memory",
+            "cooling",
+            "adlx",
+            "benchmark",
+            "benchmark_history",
+            "autotune",
+            "last_memory_benchmark",
+        ] {
+            value.as_object_mut().unwrap().remove(key);
+        }
+        let status: CoreStatusSnapshot = serde_json::from_value(value).unwrap();
+        assert!(status.hardware.topology.is_none());
+        assert!(status.hardware.gpu_pci_device_ids.is_empty());
+        assert_eq!(status.telemetry, Some(TelemetrySnapshot::default()));
+        assert_eq!(status.diagnostics, DiagnosticsSummary::default());
+        assert_eq!(status.benchmark.phase, BenchmarkPhase::Idle);
     }
 
     #[test]

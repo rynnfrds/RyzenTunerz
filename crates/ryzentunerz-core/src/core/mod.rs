@@ -15,11 +15,11 @@ use crate::{
 };
 use ipc_server::{IpcEnvelope, IpcServerHandle, send_ipc_request, spawn_ipc_server};
 use ryzentunerz_common::{
-    ActiveAppOverride, AppRule, ApplyParamStatus, Capabilities, CoreStatusSnapshot, EventLogEntry,
-    EventSeverity, HardwareInfo, IpcRequest, IpcResponse, MOCK_PIPE_NAME, OemSnapshotSource,
-    OsdConfig, OsdMetrics, PIPE_NAME, PowerState, Profile, ProfileKind, RequestedVsActual,
-    RunningAppInfo, RyzenTunerzConfig, SecurityStatus, TelemetrySnapshot, TuningParams,
-    WindowsPowerConfig, shutdown_event_name,
+    ActiveAppOverride, AdvancedProcessorPowerRequest, AppRule, ApplyParamStatus, Capabilities,
+    CoreStatusSnapshot, EventLogEntry, EventSeverity, HardwareInfo, IpcRequest, IpcResponse,
+    MOCK_PIPE_NAME, OemSnapshotSource, OsdConfig, OsdMetrics, PIPE_NAME, PowerState, Profile,
+    ProfileKind, RequestedVsActual, RunningAppInfo, RyzenTunerzConfig, SecurityStatus,
+    TelemetrySnapshot, TuningParams, WindowsPowerConfig, shutdown_event_name,
 };
 use std::{
     collections::VecDeque,
@@ -140,7 +140,9 @@ fn attach_parent_console() {
 
 fn current_windows_power_from_state(state: &PowerState) -> WindowsPowerConfig {
     WindowsPowerConfig {
-        power_mode: Some(state.active_power_mode),
+        power_mode: state
+            .overlay_supported_on_active_plan
+            .then_some(state.active_power_mode),
         power_plan_guid: Some(state.active_plan_guid.clone()),
         boost_mode: state.ac_boost_mode,
         min_processor_state: state.ac_min_state,
@@ -152,7 +154,33 @@ fn current_windows_power_from_state(state: &PowerState) -> WindowsPowerConfig {
         dc_max_processor_state: state.dc_max_state,
         dc_max_freq_mhz: state.dc_max_freq_mhz,
         dc_min_parked_cores_pct: state.dc_min_parked_cores_pct,
+        epp_percent: state.ac_epp_percent,
+        dc_epp_percent: state.dc_epp_percent,
+        perf_inc_policy: state.ac_perf_inc_policy,
+        dc_perf_inc_policy: state.dc_perf_inc_policy,
+        perf_dec_policy: state.ac_perf_dec_policy,
+        dc_perf_dec_policy: state.dc_perf_dec_policy,
+        perf_inc_threshold_pct: state.ac_perf_inc_threshold_pct,
+        dc_perf_inc_threshold_pct: state.dc_perf_inc_threshold_pct,
+        perf_dec_threshold_pct: state.ac_perf_dec_threshold_pct,
+        dc_perf_dec_threshold_pct: state.dc_perf_dec_threshold_pct,
+        perf_inc_time: state.ac_perf_inc_time,
+        dc_perf_inc_time: state.dc_perf_inc_time,
+        perf_dec_time: state.ac_perf_dec_time,
+        dc_perf_dec_time: state.dc_perf_dec_time,
+        max_parked_cores_pct: state.ac_max_parked_cores_pct,
+        dc_max_parked_cores_pct: state.dc_max_parked_cores_pct,
+        core_parking_inc_policy: state.ac_core_parking_inc_policy,
+        dc_core_parking_inc_policy: state.dc_core_parking_inc_policy,
+        core_parking_dec_policy: state.ac_core_parking_dec_policy,
+        dc_core_parking_dec_policy: state.dc_core_parking_dec_policy,
     }
+}
+
+fn update_processor_capabilities(caps: &mut Capabilities, state: &PowerState) {
+    caps.epp = state.windows_capabilities.epp;
+    caps.perf_scaling_policies = state.windows_capabilities.perf_policies;
+    caps.core_parking_policies = state.windows_capabilities.core_parking_policies;
 }
 
 fn verified_limits_from_report(report: &RequestedVsActual) -> Option<TuningParams> {
@@ -211,7 +239,7 @@ fn verified_limits_from_report(report: &RequestedVsActual) -> Option<TuningParam
 #[derive(Clone)]
 enum LastAppliedSource {
     Profile(String),
-    AdHoc(TuningParams, WindowsPowerConfig),
+    AdHoc(Box<(TuningParams, WindowsPowerConfig)>),
 }
 
 struct AppRuleTarget {
@@ -360,6 +388,8 @@ impl CoreApp {
             }
         };
 
+        let mut capabilities = capabilities;
+        update_processor_capabilities(&mut capabilities, &power_state);
         let mut cfg = load.config;
 
         let mut dirty = false;
@@ -551,6 +581,7 @@ impl CoreApp {
             osd_status: self.osd.status(),
             config: self.config.clone(),
             recent_events: self.recent_events.iter().cloned().collect(),
+            ..Default::default()
         }
     }
 
@@ -694,6 +725,7 @@ impl CoreApp {
             if let Some(percent) = self.mock_battery_override {
                 state.battery_percent = Some(percent);
             }
+            update_processor_capabilities(&mut self.capabilities, &state);
             self.power_state = state;
         }
     }
@@ -707,6 +739,14 @@ impl CoreApp {
         if let Some(percent) = self.mock_battery_override {
             snap.battery_percent = Some(percent);
         }
+        if self.is_mock {
+            snap.battery_rate_mw = if let Some(ac) = self.mock_ac_override {
+                Some(if ac { 14_000 } else { -11_000 })
+            } else {
+                self.power_state.battery_rate_mw
+            };
+            self.power_state.battery_rate_mw = snap.battery_rate_mw;
+        }
         self.latest_telemetry = Some(snap.clone());
         snap
     }
@@ -714,26 +754,63 @@ impl CoreApp {
     fn apply_windows_power_safe(
         &mut self,
         win_cfg: &WindowsPowerConfig,
-        warnings: &mut Vec<String>,
+        report: &mut RequestedVsActual,
+        restore_oem: bool,
     ) -> Result<(), String> {
-        let ac = self.power_state.ac_online;
-        match self.power.apply_windows_config(win_cfg, ac) {
-            Ok(()) => {}
+        // OEM snapshots store independent sources. Legacy profiles may use the active source.
+        let ac = restore_oem || self.power_state.ac_online;
+        let result = match self.power.apply_windows_config_with_readback(win_cfg, ac) {
             Err(PowerError::OverlayUnsupported) => {
-                warnings.push(
+                report.warnings.push(
                     "Windows Power Mode skipped because the active Power Plan does not use Balanced personality."
                         .into(),
                 );
                 let mut fallback = win_cfg.clone();
                 fallback.power_mode = None;
-                if let Err(err) = self.power.apply_windows_config(&fallback, ac) {
-                    return Err(err.to_string());
-                }
+                self.power.apply_windows_config_with_readback(&fallback, ac)
             }
-            Err(err) => return Err(err.to_string()),
-        }
+            result => result,
+        };
         self.refresh_power_state();
+        let entries = result.map_err(|err| err.to_string())?;
+        report.entries.extend(entries);
         Ok(())
+    }
+
+    fn set_processor_power(
+        &mut self,
+        ac: bool,
+        req: &AdvancedProcessorPowerRequest,
+    ) -> (IpcResponse, bool) {
+        let result = self.power.apply_advanced_processor_settings(ac, req);
+        self.refresh_power_state();
+        match result {
+            Ok(entries) => {
+                if !entries.is_empty() {
+                    let profile_id = self.effective_profile_id();
+                    let mut report = self
+                        .requested_vs_actual
+                        .take()
+                        .filter(|report| report.profile_id == profile_id)
+                        .unwrap_or_default();
+                    report.profile_id = profile_id;
+                    report.applied_at_unix_ms = now_unix_ms();
+                    report.entries.retain(|existing| {
+                        !entries.iter().any(|entry| entry.name == existing.name)
+                    });
+                    report.entries.extend(entries);
+                    self.requested_vs_actual = Some(report);
+                }
+                (IpcResponse::Status(Box::new(self.status_snapshot())), false)
+            }
+            Err(err) => (
+                IpcResponse::Error {
+                    code: "processor_power_failed".into(),
+                    message: err.to_string(),
+                },
+                false,
+            ),
+        }
     }
 
     pub fn apply_profile_internal(
@@ -745,6 +822,11 @@ impl CoreApp {
             .cloned()
             .ok_or_else(|| format!("Profile not found: {profile_id}"))?;
 
+        safety::validate_windows_power(
+            &profile.windows_power,
+            profile.kind == ProfileKind::OemDefault || self.power_state.ac_online,
+        )
+        .map_err(|err| err.to_string())?;
         let mut report = safety::apply_safe_tuning(
             &mut *self.backend,
             &profile.id,
@@ -755,9 +837,11 @@ impl CoreApp {
         )
         .map_err(|e| e.to_string())?;
 
-        if let Err(err) =
-            self.apply_windows_power_safe(&profile.windows_power, &mut report.warnings)
-        {
+        if let Err(err) = self.apply_windows_power_safe(
+            &profile.windows_power,
+            &mut report,
+            profile.kind == ProfileKind::OemDefault,
+        ) {
             report
                 .warnings
                 .push(format!("Windows power update failed: {err}"));
@@ -814,7 +898,7 @@ impl CoreApp {
         )
         .map_err(|e| e.to_string())?;
 
-        if let Err(err) = self.apply_windows_power_safe(&oem.windows_power, &mut report.warnings) {
+        if let Err(err) = self.apply_windows_power_safe(&oem.windows_power, &mut report, true) {
             report
                 .warnings
                 .push(format!("OEM Windows power restore failed: {err}"));
@@ -1157,6 +1241,8 @@ impl CoreApp {
         tuning: TuningParams,
         windows_power: WindowsPowerConfig,
     ) -> Result<(), String> {
+        safety::validate_windows_power(&windows_power, self.power_state.ac_online)
+            .map_err(|err| err.to_string())?;
         let id = self.effective_profile_id();
         let mut report = safety::apply_safe_tuning(
             &mut *self.backend,
@@ -1167,13 +1253,14 @@ impl CoreApp {
             &self.config.consent,
         )
         .map_err(|err| err.to_string())?;
-        if let Err(err) = self.apply_windows_power_safe(&windows_power, &mut report.warnings) {
+        if let Err(err) = self.apply_windows_power_safe(&windows_power, &mut report, false) {
             report
                 .warnings
                 .push(format!("Windows power update failed: {err}"));
         }
         self.last_verified_limits = verified_limits_from_report(&report);
-        self.last_applied_source = Some(LastAppliedSource::AdHoc(tuning, windows_power));
+        self.last_applied_source =
+            Some(LastAppliedSource::AdHoc(Box::new((tuning, windows_power))));
         self.requested_vs_actual = Some(report);
         self.sync_tray();
         Ok(())
@@ -1184,7 +1271,8 @@ impl CoreApp {
             Some(LastAppliedSource::Profile(id)) => self
                 .apply_profile_internal(&id, self.active_app_override.is_some())
                 .map(|_| ()),
-            Some(LastAppliedSource::AdHoc(tuning, windows_power)) => {
+            Some(LastAppliedSource::AdHoc(request)) => {
+                let (tuning, windows_power) = *request;
                 self.apply_ad_hoc(tuning, windows_power)
             }
             None => Err("No previous tuning source is available".into()),
@@ -1456,6 +1544,7 @@ impl CoreApp {
         self.backend = backend::create_backend(false, &self.hardware, &self.security);
         self.capabilities =
             hardware::effective_capabilities(self.hardware.family, self.backend.status().available);
+        update_processor_capabilities(&mut self.capabilities, &self.power_state);
         self.last_verified_limits = None;
     }
 
@@ -1765,26 +1854,37 @@ impl CoreApp {
                 max_state,
                 max_freq_mhz,
                 min_parked_cores_pct,
-            } => match self.power.set_processor_settings(
+            } => self.set_processor_power(
                 ac,
-                boost_mode,
-                min_state,
-                max_state,
-                max_freq_mhz,
-                min_parked_cores_pct,
-            ) {
-                Ok(()) => {
-                    self.refresh_power_state();
-                    (IpcResponse::Status(Box::new(self.status_snapshot())), false)
-                }
-                Err(err) => (
-                    IpcResponse::Error {
-                        code: "processor_power_failed".into(),
-                        message: err.to_string(),
-                    },
-                    false,
-                ),
-            },
+                &AdvancedProcessorPowerRequest {
+                    boost_mode,
+                    min_state,
+                    max_state,
+                    max_freq_mhz,
+                    min_parked_cores_pct,
+                    ..Default::default()
+                },
+            ),
+            IpcRequest::SetAdvancedProcessorPower { ac, settings } => {
+                self.set_processor_power(ac, &settings)
+            }
+            IpcRequest::SetBackgroundEfficiencyConfig { .. }
+            | IpcRequest::RunMemoryBenchmark
+            | IpcRequest::SetAdlx3DSettings { .. }
+            | IpcRequest::StartBenchmark { .. }
+            | IpcRequest::CancelBenchmark
+            | IpcRequest::DeleteBenchmark { .. }
+            | IpcRequest::SetBenchmarkBaseline { .. }
+            | IpcRequest::StartAutoTune { .. }
+            | IpcRequest::CancelAutoTune
+            | IpcRequest::ApplyAutoTuneBest { .. }
+            | IpcRequest::RollbackAutoTune => (
+                IpcResponse::Error {
+                    code: "not_yet_implemented".into(),
+                    message: "This command is reserved for a later engineering phase.".into(),
+                },
+                false,
+            ),
             IpcRequest::SetAdaptiveConfig { config } => {
                 self.config.adaptive = config;
                 config::normalize_config(&mut self.config);
@@ -1931,6 +2031,7 @@ impl CoreApp {
                 apply_profile_on_startup,
                 ryzenadj_dll_path,
                 ryzenadj_cli_path,
+                presentmon_path,
             } => {
                 let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("ryzentunerz.exe"));
                 let exe_dir = exe.parent();
@@ -1994,6 +2095,10 @@ impl CoreApp {
                 self.config.apply_profile_on_startup = apply_profile_on_startup;
                 self.config.ryzenadj_dll_path = clean_dll;
                 self.config.ryzenadj_cli_path = clean_cli;
+                if let Some(path) = presentmon_path {
+                    // An omitted v1 field keeps the existing selection. An empty string clears it.
+                    self.config.presentmon_path = (!path.trim().is_empty()).then_some(path);
+                }
 
                 if paths_changed && !self.is_mock {
                     self.reload_backend();
