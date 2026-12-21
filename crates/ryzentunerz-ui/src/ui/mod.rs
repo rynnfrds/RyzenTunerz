@@ -34,10 +34,12 @@ fn progress_label(phase: BenchmarkPhase, message: &str) -> String {
 pub fn run() -> eframe::Result<()> {
     let mut mode = Connect::Live;
     let mut endpoint = PIPE_NAME.to_owned();
+    let mut start_core = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--mock" => mode = Connect::Mock,
+            "--start-core" => start_core = true,
             "--pipe" => {
                 if let Some(pipe) = args.next() {
                     endpoint = pipe;
@@ -45,6 +47,9 @@ pub fn run() -> eframe::Result<()> {
             }
             _ => {}
         }
+    }
+    if start_core && mode != Connect::Mock {
+        mode = Connect::Launch;
     }
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("RyzenTunerz")
@@ -99,6 +104,21 @@ const PAGES: [(Page, &str); 12] = [
     (Page::Settings, "Settings"),
 ];
 
+const NAV_GROUPS: &[(&str, &[Page])] = &[
+    ("Workspace", &[Page::Overview, Page::Monitoring]),
+    (
+        "Performance",
+        &[Page::Tuning, Page::Adaptive, Page::AutoTune],
+    ),
+    ("Apps", &[Page::Rules]),
+    (
+        "System controls",
+        &[Page::WindowsPower, Page::Gpu, Page::Hardware],
+    ),
+    ("Analysis", &[Page::Diagnostics, Page::Benchmarks]),
+    ("Preferences", &[Page::Settings]),
+];
+
 #[derive(Default)]
 struct Workspace {
     page: Page,
@@ -124,6 +144,9 @@ struct Workspace {
     watchdog: Option<WatchdogConfig>,
     rule: Option<AppRule>,
     running_picker: Option<app_profiles::RunningAppPicker>,
+    profile_review_id: Option<String>,
+    apply_once_review: Option<Profile>,
+    autotune_review_candidate: Option<u32>,
     paths: Option<[String; 3]>,
     history: VecDeque<TelemetrySnapshot>,
     confirmation: Option<(&'static str, &'static str, IpcRequest)>,
@@ -150,7 +173,7 @@ impl Workspace {
         let Some((title, message, _)) = self.confirmation.as_ref() else {
             return;
         };
-        let (confirmed, closed) = confirm_modal(ui, title, message);
+        let (confirmed, closed) = confirm_modal(ui, title, message, confirmation_action(title));
         if confirmed {
             self.request = self.confirmation.take().map(|(_, _, request)| request);
         } else if closed {
@@ -218,24 +241,6 @@ impl Workspace {
         }
     }
 
-    fn quick_profile(&mut self, ui: &mut Ui, s: &CoreStatusSnapshot) {
-        egui::ComboBox::from_id_salt("quick_profile")
-            .width(100.0)
-            .selected_text(profile_name(s, &s.active_profile_id))
-            .show_ui(ui, |ui| {
-                for profile in &s.config.profiles {
-                    if ui
-                        .selectable_label(profile.id == s.active_profile_id, &profile.name)
-                        .clicked()
-                    {
-                        self.queue(IpcRequest::ApplyProfile {
-                            profile_id: profile.id.clone(),
-                        });
-                    }
-                }
-            });
-    }
-
     fn target_picker(&mut self, ui: &mut Ui, target: &mut String, pid: &mut Option<u32>) {
         ui.horizontal_wrapped(|ui| {
             ui.label("Target executable");
@@ -291,24 +296,25 @@ impl Workspace {
                     .max_height((ui.available_height() - footer_height).max(0.0))
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 5.0;
-                        for (index, (page, name)) in PAGES.into_iter().enumerate() {
-                            let group = match index {
-                                0 => Some("Workspace"),
-                                2 => Some("Performance"),
-                                7 => Some("Analysis"),
-                                10 => Some("System"),
-                                _ => None,
-                            };
-                            if let Some(group) = group {
-                                ui.add_space(2.0);
-                                if !self.collapsed {
-                                    ui.weak(group);
-                                }
+                        for (group, pages) in NAV_GROUPS {
+                            if !self.collapsed {
+                                ui.add_space(4.0);
+                                ui.weak(*group);
                             }
-                            if icons::navigation(ui, index, name, self.collapsed, self.page == page)
+                            for page in *pages {
+                                let index = *page as usize;
+                                let name = PAGES[index].1;
+                                if icons::navigation(
+                                    ui,
+                                    index,
+                                    name,
+                                    self.collapsed,
+                                    self.page == *page,
+                                )
                                 .clicked()
-                            {
-                                self.page = page;
+                                {
+                                    self.page = *page;
+                                }
                             }
                         }
                     });
@@ -319,7 +325,15 @@ impl Workspace {
                     if !s.version.is_empty() {
                         ui.weak(format!("Core  {}", s.version));
                     }
-                    ui.label(s.backend.kind.display_name());
+                    let backend_status = if s.is_mock {
+                        ("Mock Mode", c.muted)
+                    } else if s.backend.available && s.backend.kind != BackendKind::PowerOnly {
+                        ("Connected", c.ok)
+                    } else {
+                        ("Degraded", c.warning)
+                    };
+                    status(ui, backend_status.0, backend_status.1);
+                    ui.weak(s.backend.kind.display_name());
                     ui.separator();
                 });
             });
@@ -327,8 +341,7 @@ impl Workspace {
             .frame(egui::Frame::new().fill(c.canvas).inner_margin(16))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.heading(PAGES[self.page as usize].1);
-                    self.quick_profile(ui, s);
+                      ui.heading(PAGES[self.page as usize].1);
                     if let Some(percent) = s.power.battery_percent {
                         let source = if s.power.ac_online { "AC" } else { "Battery" };
                         let rate = s.telemetry.as_ref().and_then(|t| t.battery_rate_mw)
@@ -415,6 +428,220 @@ fn profile_name<'a>(s: &'a CoreStatusSnapshot, id: &'a str) -> &'a str {
         .find(|p| p.id == id)
         .map(|p| p.name.as_str())
         .unwrap_or(if id.is_empty() { "Unavailable" } else { id })
+}
+
+fn confirmation_action(title: &str) -> &'static str {
+    let title = title.to_ascii_lowercase();
+    if title.contains("delete") {
+        "Delete"
+    } else if title.contains("rollback") {
+        "Restore saved values"
+    } else if title.contains("recapture") {
+        "Replace OEM baseline"
+    } else if title.contains("full backup") || title.contains("import") {
+        "Restore full backup"
+    } else if title.contains("oem settings") {
+        "Restore OEM settings"
+    } else if title.contains("restore") {
+        "Restore settings"
+    } else if title.contains("allow") {
+        "Grant consent"
+    } else if title.contains("apply") {
+        "Apply changes"
+    } else {
+        "Confirm"
+    }
+}
+
+pub(super) fn tuning_request_summary(tuning: &TuningParams) -> Vec<String> {
+    let mut rows = Vec::new();
+    for (label, value, unit) in crate::values::tuning_values(tuning) {
+        if let Some(value) = value {
+            rows.push(format!("{label}: {}", numeric(Some(value), unit)));
+        }
+    }
+    if let Some(value) = tuning.cpu_boost_hint {
+        rows.push(format!("CPU power bias: {}", value.display_name()));
+    }
+    for (label, value, unit) in [
+        ("VRM current", tuning.vrm_current_ma.map(f64::from), "mA"),
+        (
+            "VRM maximum current",
+            tuning.vrmmax_current_ma.map(f64::from),
+            "mA",
+        ),
+        (
+            "SoC VRM current",
+            tuning.vrmsoc_current_ma.map(f64::from),
+            "mA",
+        ),
+        (
+            "SoC VRM maximum current",
+            tuning.vrmsocmax_current_ma.map(f64::from),
+            "mA",
+        ),
+        (
+            "APU skin temperature",
+            tuning.apu_skin_temp_c.map(f64::from),
+            "°C",
+        ),
+        (
+            "dGPU skin temperature",
+            tuning.dgpu_skin_temp_c.map(f64::from),
+            "°C",
+        ),
+        (
+            "Minimum GPU clock",
+            tuning.min_gfxclk_mhz.map(f64::from),
+            "MHz",
+        ),
+        (
+            "Maximum GPU clock",
+            tuning.max_gfxclk_mhz.map(f64::from),
+            "MHz",
+        ),
+        ("Minimum FCLK", tuning.min_fclk_mhz.map(f64::from), "MHz"),
+        ("Maximum FCLK", tuning.max_fclk_mhz.map(f64::from), "MHz"),
+    ] {
+        if let Some(value) = value {
+            rows.push(format!("{label}: {}", numeric(Some(value), unit)));
+        }
+    }
+    rows
+}
+
+pub(super) fn windows_power_request_summary(config: &WindowsPowerConfig) -> Vec<String> {
+    let mut rows = Vec::new();
+    if let Some(value) = config.power_mode {
+        rows.push(format!("Power mode: {}", value.display_name()));
+    }
+    if let Some(value) = config.power_plan_guid.as_deref() {
+        rows.push(format!("Power plan: {value}"));
+    }
+    if let Some(value) = config.boost_mode {
+        rows.push(format!("AC boost mode: {}", value.display_name()));
+    }
+    if let Some(value) = config.dc_boost_mode {
+        rows.push(format!("DC boost mode: {}", value.display_name()));
+    }
+    macro_rules! add_value {
+        ($label:expr, $value:expr, $unit:expr) => {
+            if let Some(value) = $value {
+                rows.push(format!("{}: {} {}", $label, value, $unit));
+            }
+        };
+    }
+    add_value!(
+        "AC minimum processor state",
+        config.min_processor_state,
+        "%"
+    );
+    add_value!(
+        "AC maximum processor state",
+        config.max_processor_state,
+        "%"
+    );
+    add_value!("AC maximum CPU frequency", config.max_freq_mhz, "MHz");
+    add_value!(
+        "AC minimum unparked cores",
+        config.min_parked_cores_pct,
+        "%"
+    );
+    add_value!(
+        "AC maximum unparked cores",
+        config.max_parked_cores_pct,
+        "%"
+    );
+    add_value!("AC EPP", config.epp_percent, "%");
+    add_value!(
+        "DC minimum processor state",
+        config.dc_min_processor_state,
+        "%"
+    );
+    add_value!(
+        "DC maximum processor state",
+        config.dc_max_processor_state,
+        "%"
+    );
+    add_value!("DC maximum CPU frequency", config.dc_max_freq_mhz, "MHz");
+    add_value!(
+        "DC minimum unparked cores",
+        config.dc_min_parked_cores_pct,
+        "%"
+    );
+    add_value!(
+        "DC maximum unparked cores",
+        config.dc_max_parked_cores_pct,
+        "%"
+    );
+    add_value!("DC EPP", config.dc_epp_percent, "%");
+    for (label, value) in [
+        (
+            "AC performance increase policy",
+            config.perf_inc_policy.map(|v| format!("{v:?}")),
+        ),
+        (
+            "AC performance decrease policy",
+            config.perf_dec_policy.map(|v| format!("{v:?}")),
+        ),
+        (
+            "AC core parking increase policy",
+            config.core_parking_inc_policy.map(|v| format!("{v:?}")),
+        ),
+        (
+            "AC core parking decrease policy",
+            config.core_parking_dec_policy.map(|v| format!("{v:?}")),
+        ),
+        (
+            "DC performance increase policy",
+            config.dc_perf_inc_policy.map(|v| format!("{v:?}")),
+        ),
+        (
+            "DC performance decrease policy",
+            config.dc_perf_dec_policy.map(|v| format!("{v:?}")),
+        ),
+        (
+            "DC core parking increase policy",
+            config.dc_core_parking_inc_policy.map(|v| format!("{v:?}")),
+        ),
+        (
+            "DC core parking decrease policy",
+            config.dc_core_parking_dec_policy.map(|v| format!("{v:?}")),
+        ),
+    ] {
+        if let Some(value) = value {
+            rows.push(format!("{label}: {value}"));
+        }
+    }
+    for (label, value) in [
+        (
+            "AC performance increase threshold",
+            config.perf_inc_threshold_pct,
+        ),
+        (
+            "AC performance decrease threshold",
+            config.perf_dec_threshold_pct,
+        ),
+        (
+            "DC performance increase threshold",
+            config.dc_perf_inc_threshold_pct,
+        ),
+        (
+            "DC performance decrease threshold",
+            config.dc_perf_dec_threshold_pct,
+        ),
+    ] {
+        add_value!(label, value, "%");
+    }
+    for (label, value) in [
+        ("AC performance increase interval", config.perf_inc_time),
+        ("AC performance decrease interval", config.perf_dec_time),
+        ("DC performance increase interval", config.dc_perf_inc_time),
+        ("DC performance decrease interval", config.dc_perf_dec_time),
+    ] {
+        add_value!(label, value, "ms");
+    }
+    rows
 }
 
 fn interval_picker(ui: &mut Ui, label: &str, current: &mut u32, options: &[u32], unit: &str) {

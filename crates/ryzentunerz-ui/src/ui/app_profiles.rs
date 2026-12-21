@@ -19,16 +19,16 @@ impl RunningAppPicker {
 
 impl Workspace {
     pub(super) fn rules(&mut self, ui: &mut Ui, s: &CoreStatusSnapshot) {
-        panel(ui, "Active app override", |ui| {
+        panel(ui, "Current foreground override", |ui| {
             if let Some(app) = &s.active_app_override {
-                ui.strong(format!(
-                    "{}   /   {}",
-                    app.exe_name,
+                ui.strong(&app.exe_name);
+                ui.label(format!(
+                    "Rule / {}   •   Effective profile / {}",
+                    app.rule_name,
                     profile_name(s, &app.profile_id)
                 ));
                 ui.weak(format!(
-                    "{}   •   Previous profile  {}",
-                    app.rule_name,
+                    "Base profile to return to / {}",
                     profile_name(s, &app.previous_profile_id)
                 ));
             } else {
@@ -76,11 +76,7 @@ impl Workspace {
                                     ui.label(profile_name(s, &r.profile_id));
                                     ui.monospace(r.priority.to_string());
                                     let mut enabled = r.enabled;
-                                    if ui
-                                        .checkbox(&mut enabled, "")
-                                        .on_hover_text("Enable rule")
-                                        .changed()
-                                    {
+                                    if ui.checkbox(&mut enabled, "Enabled").changed() {
                                         self.queue(IpcRequest::UpsertAppRule {
                                             rule: AppRule {
                                                 enabled,
@@ -125,16 +121,13 @@ impl Workspace {
         };
         let mut cancel = false;
         panel(ui, "Rule editor", |ui| {
+            ui.weak(
+                  "Choose an application first, then select the profile to use while its window is in the foreground.",
+              );
+            section_header(ui, "Choose application");
             egui::Grid::new("edit rule")
                 .spacing([16.0, 8.0])
                 .show(ui, |ui| {
-                    label_with_tip(
-                        ui,
-                        "Rule name",
-                        "Rule Name: Friendly label identifying this rule in the list and active status.",
-                    );
-                    ui.add(egui::TextEdit::singleline(&mut rule.name).desired_width(340.0));
-                    ui.end_row();
                     label_with_tip(
                         ui,
                         "App file",
@@ -172,6 +165,13 @@ impl Workspace {
                         });
                     });
                     ui.end_row();
+                      label_with_tip(
+                          ui,
+                          "Rule name",
+                          "Rule Name: Friendly label identifying this rule in the list and active status.",
+                      );
+                      ui.add(egui::TextEdit::singleline(&mut rule.name).desired_width(340.0));
+                      ui.end_row();
                 label_with_tip(
                     ui,
                     "Match mode",
@@ -220,15 +220,18 @@ impl Workspace {
                 ui.checkbox(&mut rule.enabled, "Use this rule");
                 ui.end_row();
             });
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.strong("Temporary boost (while app is focused)");
-                info_tip(
-                    ui,
-                    "RyzenTunerz uses Win32 APIs to adjust process priority and Windows core parking, and to request a 1 ms timer period from the daemon. No DLL injection is required. The boost ends when the app loses focus or exits.",
-                );
-            });
-            ui.horizontal_wrapped(|ui| {
+            ui.collapsing("Process controls (advanced)", |ui| {
+                  ui.weak(
+                      "These temporary controls apply only while the matched app is in the foreground.",
+                  );
+                  ui.horizontal(|ui| {
+                      ui.strong("Temporary process boost");
+                      info_tip(
+                          ui,
+                          "RyzenTunerz uses Win32 APIs to adjust process priority and Windows core parking, and to request a 1 ms timer period from the daemon. No DLL injection is required. The boost ends when the app loses focus or exits.",
+                      );
+                  });
+                  ui.horizontal_wrapped(|ui| {
                 ui.horizontal(|ui| {
                     ui.label("Process priority");
                     egui::ComboBox::from_id_salt("app process priority")
@@ -245,7 +248,8 @@ impl Workspace {
                                     priority.display_name(),
                                 );
                             }
-                        });
+                  });
+              });
                 });
                 ui.checkbox(&mut rule.boost.disable_core_parking, "Disable core parking");
                 ui.checkbox(

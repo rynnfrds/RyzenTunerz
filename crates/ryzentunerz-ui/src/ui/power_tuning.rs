@@ -289,6 +289,7 @@ fn windows_fields(ui: &mut Ui, w: &mut WindowsPowerConfig, c: &Capabilities) {
 impl Workspace {
     pub(super) fn tuning(&mut self, ui: &mut Ui, s: &CoreStatusSnapshot) {
         let profiles = &s.config.profiles;
+        let selected_before = self.selected.clone();
         if !self.selected.is_empty()
             && !profiles.iter().any(|p| p.id == self.selected)
             && let Some(first) = profiles.first()
@@ -359,15 +360,13 @@ impl Workspace {
                 });
                 if let Some(p) = profiles.iter().find(|p| p.id == self.selected) {
                     ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .add_enabled_ui(can_apply(&p.tuning, s), |ui| {
-                                primary(ui, "Apply profile")
-                            })
-                            .inner
-                        {
-                            self.queue(IpcRequest::ApplyProfile {
-                                profile_id: p.id.clone(),
-                            });
+                        if p.id == s.active_profile_id {
+                            status(ui, "Active base profile", colors(ui).accent);
+                        } else {
+                            status(ui, "Draft selection", colors(ui).muted);
+                        }
+                        if ui.button("Review & Apply").clicked() {
+                            self.profile_review_id = Some(p.id.clone());
                         }
                         ui.weak(&p.description);
                     });
@@ -378,6 +377,114 @@ impl Workspace {
             }
         });
 
+        if self.selected != selected_before {
+            self.apply_once_review = None;
+        }
+        if self.selected != selected_before || self.profile.is_some() {
+            self.profile_review_id = None;
+        }
+        if let Some(review_id) = self.profile_review_id.clone() {
+            if let Some(p) = profiles.iter().find(|p| p.id == review_id) {
+                panel(ui, "Review profile apply", |ui| {
+                    ui.heading(&p.name);
+                    if !p.description.trim().is_empty() {
+                        ui.label(&p.description);
+                    }
+                    if s.active_app_override.is_some() {
+                        ui.colored_label(
+                            colors(ui).warning,
+                            "Applying this base profile will end the active Game Profiles override.",
+                        );
+                    }
+                    section_header(ui, "Tuning requests");
+                    let tuning_requests = super::tuning_request_summary(&p.tuning);
+                    if tuning_requests.is_empty() {
+                        ui.weak("No processor tuning values are requested by this profile.");
+                    } else {
+                        for request in tuning_requests {
+                            ui.label(request);
+                        }
+                    }
+                    section_header(ui, "Windows power requests");
+                    let windows_requests = super::windows_power_request_summary(&p.windows_power);
+                    if windows_requests.is_empty() {
+                        ui.weak("No Windows power changes are requested by this profile.");
+                    } else {
+                        for request in windows_requests {
+                            ui.label(request);
+                        }
+                    }
+                    section_header(ui, "Recovery");
+                    if let Some(snapshot) = &s.config.oem_snapshot {
+                        ui.label(if snapshot.verified {
+                            "Restore OEM settings is available from Overview; its saved baseline is verified."
+                        } else {
+                            "Restore OEM settings is available from Overview; its saved baseline is not verified."
+                        });
+                    } else if p.id != s.active_profile_id {
+                        ui.label(format!(
+                            "No OEM baseline is saved. Reapply {} from this library to restore the current base profile.",
+                            profile_name(s, &s.active_profile_id)
+                        ));
+                    } else {
+                        ui.label(
+                            "No OEM baseline is saved. Choose another saved profile here to change the requested settings.",
+                        );
+                    }
+                    let hierarchy_valid = valid_power_hierarchy(&p.tuning);
+                    let settings_supported = supported_settings(&p.tuning, s);
+                    let consent_granted = has_required_consent(&p.tuning, &s.config.consent);
+                    let windows_valid = valid_windows_config(&p.windows_power);
+                    if !hierarchy_valid {
+                        ui.colored_label(
+                            colors(ui).warning,
+                            "Blocked: sustained, medium-burst, and short-burst limits are out of order.",
+                        );
+                    }
+                    if !settings_supported {
+                        ui.colored_label(
+                            colors(ui).warning,
+                            "Blocked: this hardware or backend does not support every requested setting.",
+                        );
+                    }
+                    if !consent_granted {
+                        ui.colored_label(
+                            colors(ui).warning,
+                            "Blocked: grant consent for the requested clock or undervolt settings first.",
+                        );
+                    }
+                    if !windows_valid {
+                        ui.colored_label(
+                            colors(ui).warning,
+                            "Blocked: the requested Windows power limits are invalid.",
+                        );
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        let apply = ui
+                            .add_enabled_ui(
+                                hierarchy_valid
+                                    && settings_supported
+                                    && consent_granted
+                                    && windows_valid,
+                                |ui| primary(ui, &format!("Apply {}", p.name)),
+                            )
+                            .inner;
+                        if apply {
+                            self.queue(IpcRequest::ApplyProfile {
+                                profile_id: p.id.clone(),
+                            });
+                            self.profile_review_id = None;
+                        }
+                        if ui.button("Discard review").clicked() {
+                            self.profile_review_id = None;
+                        }
+                    });
+                });
+            } else {
+                self.profile_review_id = None;
+            }
+        }
+
         let editing = self.profile.is_some();
         if let Some(mut profile) = self
             .profile
@@ -385,8 +492,20 @@ impl Workspace {
             .or_else(|| profiles.iter().find(|p| p.id == self.selected).cloned())
         {
             let original = profile.clone();
+            let draft_changed = profiles
+                .iter()
+                .find(|saved| saved.id == profile.id)
+                .is_none_or(|saved| saved != &profile);
             let mut cancel = false;
             panel(ui, "Power & thermal limits", |ui| {
+                if draft_changed {
+                    status(ui, "Draft not saved", colors(ui).warning);
+                    ui.weak(
+                        "Save profile stores this draft in the library. Review Apply once sends it temporarily; Discard draft drops the unsaved edits.",
+                    );
+                } else if editing {
+                    status(ui, "Editing saved profile", colors(ui).muted);
+                }
                 if editing && !profile.is_builtin {
                     ui.horizontal_wrapped(|ui| {
                         ui.label("Name");
@@ -409,10 +528,19 @@ impl Workspace {
                 section_header(ui, "Standard power and thermal limits");
                 let live = s.telemetry.as_ref();
                 let oem = s.config.oem_snapshot.as_ref().map(|o| &o.tuning);
+                ui.weak(
+                    "Live telemetry is separate from requested settings. Latest status belongs to the most recent apply report and may come from another profile.",
+                );
                 compact_table(
                     ui,
                     "limits",
-                    &["Limit", "Hardware", "OEM", "Requested", "Status"],
+                    &[
+                        "Limit",
+                        "Live telemetry",
+                        "OEM baseline",
+                        "Requested",
+                        "Latest status",
+                    ],
                     |ui| {
                         slider_control(
                             ui,
@@ -554,13 +682,14 @@ impl Workspace {
                         );
                     },
                 );
-                section_header(ui, "SMU power hint");
+                section_header(ui, "CPU power hint");
                 egui::Grid::new("smu_hint").show(ui, |ui| {
                     cpu_power_hint(ui, &mut t.cpu_boost_hint, c, active)
                 });
-                section_header(ui, "Expert controls");
-                ui.colored_label(colors(ui).warning, "Current, clock and voltage changes can cause instability. Review the control limits and any required consent before applying.");
-                egui::Grid::new("expert_limits").spacing([12.0, 4.0]).show(ui, |ui| {
+                ui.collapsing("Expert controls (advanced)", |ui| {
+                    ui.colored_label(colors(ui).warning, "Current, clock and voltage changes can cause instability. Review the control limits and any required consent before applying.");
+                    section_header(ui, "Clock, current and thermal limits");
+                    egui::Grid::new("expert_limits").spacing([12.0, 4.0]).show(ui, |ui| {
                         parameter(
                             ui,
                             "Graphics clock (MHz)",
@@ -672,7 +801,7 @@ impl Workspace {
                             active && c.fclk_clock_range && consent.igpu_clock_accepted,
                         );
                     });
-                ui.horizontal_wrapped(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                     if active
                         && (c.igpu_clock || c.igpu_clock_range || c.fclk_clock_range)
                         && !consent.igpu_clock_accepted
@@ -711,6 +840,7 @@ impl Workspace {
                             },
                         ));
                     }
+                    });
                 });
                 if editing && !profile.is_builtin {
                     ui.collapsing("Windows settings saved with this profile", |ui| {
@@ -806,12 +936,25 @@ impl Workspace {
                         "Power limits must satisfy Sustained <= Medium burst <= Short burst (STAPM <= Slow PPT <= Fast PPT).",
                     );
                 }
+                if !active {
+                    ui.colored_label(
+                        colors(ui).warning,
+                        "Processor tuning is unavailable with the current backend.",
+                    );
+                }
+                if !valid_windows_config(&profile.windows_power) {
+                    ui.colored_label(
+                        colors(ui).warning,
+                        "Windows AC/DC limits are invalid. Check minimum and maximum processor states, frequency caps, and core parking values.",
+                    );
+                }
                 if !supported_settings(&profile.tuning, s) {
                     ui.colored_label(
                         colors(ui).warning,
                         "This profile requests settings unavailable on this hardware or backend.",
                     );
-                } else if !has_required_consent(&profile.tuning, consent) {
+                }
+                if !has_required_consent(&profile.tuning, consent) {
                     ui.colored_label(
                         colors(ui).warning,
                         "Grant consent before applying the requested clock or undervolt settings.",
@@ -832,22 +975,15 @@ impl Workspace {
                             self.queue(IpcRequest::UpsertProfile {
                                 profile: profile.clone(),
                             });
+                            self.apply_once_review = None;
                         }
-                        if ui
-                            .add_enabled(
-                                active
-                                    && can_apply(&profile.tuning, s)
-                                    && valid_windows_config(&profile.windows_power),
-                                egui::Button::new("Apply once"),
-                            )
-                            .clicked()
-                        {
-                            self.queue(IpcRequest::ApplyAdHocTuning {
-                                tuning: profile.tuning.clone(),
-                                windows_power: profile.windows_power.clone(),
-                            });
+                        if ui.button("Review Apply once").clicked() {
+                            self.apply_once_review = Some(profile.clone());
                         }
-                        cancel = ui.button("Cancel edits").clicked();
+                        cancel = ui.button("Discard draft").clicked();
+                        if cancel {
+                            self.apply_once_review = None;
+                        }
                     });
                     if profile.is_builtin {
                         ui.weak(
@@ -859,6 +995,116 @@ impl Workspace {
             if !cancel && (editing || original != profile) {
                 self.profile = Some(profile);
             }
+        }
+        if let Some(review) = self.apply_once_review.clone() {
+            panel(ui, "Review Apply once", |ui| {
+                ui.strong(format!("{} / one-time request", review.name));
+                let draft_matches = self.profile.as_ref().is_some_and(|draft| draft == &review);
+                if !draft_matches {
+                    ui.colored_label(
+                        colors(ui).warning,
+                        "The draft changed after this review. Discard this review and review the current draft again.",
+                    );
+                }
+                section_header(ui, "Tuning requests");
+                let tuning_requests = super::tuning_request_summary(&review.tuning);
+                let has_tuning_requests = !tuning_requests.is_empty();
+                if !has_tuning_requests {
+                    ui.weak("No processor tuning values are requested by this draft.");
+                } else {
+                    for request in tuning_requests {
+                        ui.label(request);
+                    }
+                }
+                section_header(ui, "Windows power requests");
+                let windows_requests = super::windows_power_request_summary(&review.windows_power);
+                let has_windows_requests = !windows_requests.is_empty();
+                if !has_windows_requests {
+                    ui.weak("No Windows power changes are requested by this draft.");
+                } else {
+                    for request in windows_requests {
+                        ui.label(request);
+                    }
+                }
+                let has_requests = has_tuning_requests || has_windows_requests;
+                if !has_requests {
+                    ui.colored_label(
+                        colors(ui).warning,
+                        "Blocked: this draft requests no tuning or Windows power changes.",
+                    );
+                }
+                section_header(ui, "Recovery");
+                if let Some(snapshot) = &s.config.oem_snapshot {
+                    ui.label(if snapshot.verified {
+                        "Restore OEM settings is available from Overview using the verified saved baseline."
+                    } else {
+                        "Restore OEM settings is available from Overview using the saved, unverified baseline."
+                    });
+                } else {
+                    ui.label(format!(
+                        "No OEM baseline is saved. Reapply {} from the profile library to restore its requests.",
+                        profile_name(s, &s.active_profile_id)
+                    ));
+                }
+                let hierarchy_valid = valid_power_hierarchy(&review.tuning);
+                let settings_supported = supported_settings(&review.tuning, s);
+                let consent_granted = has_required_consent(&review.tuning, &s.config.consent);
+                let windows_valid = valid_windows_config(&review.windows_power);
+                let backend_available =
+                    s.backend.available && s.backend.kind != BackendKind::PowerOnly;
+                if !backend_available {
+                    ui.colored_label(
+                        colors(ui).warning,
+                        "Blocked: processor tuning is unavailable with the current backend.",
+                    );
+                }
+                if !hierarchy_valid {
+                    ui.colored_label(
+                        colors(ui).warning,
+                        "Blocked: sustained, medium-burst, and short-burst limits are out of order.",
+                    );
+                }
+                if !settings_supported {
+                    ui.colored_label(
+                        colors(ui).warning,
+                        "Blocked: this hardware or backend does not support every requested setting.",
+                    );
+                }
+                if !consent_granted {
+                    ui.colored_label(
+                        colors(ui).warning,
+                        "Blocked: grant consent for the requested clock or undervolt settings first.",
+                    );
+                }
+                if !windows_valid {
+                    ui.colored_label(
+                        colors(ui).warning,
+                        "Blocked: the requested Windows power limits are invalid.",
+                    );
+                }
+                ui.horizontal_wrapped(|ui| {
+                    let apply = ui
+                        .add_enabled_ui(
+                            draft_matches
+                                && has_requests
+                                && backend_available
+                                && can_apply(&review.tuning, s)
+                                && windows_valid,
+                            |ui| primary(ui, "Apply once"),
+                        )
+                        .inner;
+                    if apply {
+                        self.queue(IpcRequest::ApplyAdHocTuning {
+                            tuning: review.tuning.clone(),
+                            windows_power: review.windows_power.clone(),
+                        });
+                        self.apply_once_review = None;
+                    }
+                    if ui.button("Discard review").clicked() {
+                        self.apply_once_review = None;
+                    }
+                });
+            });
         }
         overview::readback(ui, s);
     }

@@ -3,6 +3,9 @@ use super::*;
 impl Workspace {
     pub(super) fn diagnostics(&mut self, ui: &mut Ui, s: &CoreStatusSnapshot) {
         panel(ui, "Primary bottleneck", |ui| {
+            ui.weak(
+                "Start with the primary finding, then check its measured evidence and suggested next step.",
+            );
             if let Some(finding) = &s.diagnostics.primary {
                 diagnostic_row(ui, finding);
             } else {
@@ -46,6 +49,9 @@ impl Workspace {
                 "Theoretical peak / {}",
                 numeric(m.theoretical_peak_gbps.map(f64::from), "GB/s")
             ));
+            ui.weak(
+                "Theoretical peak is an estimate; the last memory benchmark, when present, shows measured results for this system.",
+            );
             ui.weak(&m.bandwidth_limitation_note);
             if ui.button("Run Memory Bandwidth Benchmark").clicked() {
                 self.queue(IpcRequest::RunMemoryBenchmark);
@@ -72,10 +78,14 @@ fn diagnostic_row(ui: &mut Ui, finding: &BottleneckDiagnostic) {
         ui.monospace(format!("{:.1} s observed", finding.observation_period_s));
     });
     ui.label(&finding.summary);
-    for measurement in &finding.supporting_measurements {
-        ui.label(measurement);
+    if !finding.supporting_measurements.is_empty() {
+        ui.weak("Supporting evidence");
+        for measurement in &finding.supporting_measurements {
+            ui.label(measurement);
+        }
     }
     if !finding.suggested_action.is_empty() {
+        ui.weak("Suggested next step");
         ui.strong(&finding.suggested_action);
     }
 }

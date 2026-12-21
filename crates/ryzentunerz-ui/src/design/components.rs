@@ -36,7 +36,13 @@ pub fn panel_with_tip(ui: &mut Ui, title: &str, help: &str, body: impl FnOnce(&m
 }
 
 fn card_pair(ui: &mut Ui, left: impl FnOnce(&mut Ui), right: impl FnOnce(&mut Ui)) {
-    let frame = card_frame(colors(ui));
+    let c = colors(ui);
+    if ui.available_width() < 760.0 {
+        card_frame(c).show(ui, left);
+        card_frame(c).show(ui, right);
+        return;
+    }
+    let frame = card_frame(c);
     ui.columns(2, |cols| {
         let (left_col, right_col) = cols.split_at_mut(1);
         let left_col = &mut left_col[0];
@@ -125,31 +131,28 @@ pub fn numeric(value: Option<f64>, unit: &str) -> String {
 }
 
 pub fn info_tip(ui: &mut Ui, help: &str) {
-    let (rect, resp) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-    let hot = resp.hovered() || resp.contains_pointer();
-    let c = colors(ui);
-    let fg = if hot { c.ink } else { c.muted };
-    let center = rect.center();
-    let painter = ui.painter();
-    if hot {
-        painter.circle_filled(center, 6.5, c.selected);
+    let response = ui
+        .add(
+            Button::new(RichText::new("?").size(12.0).strong())
+                .small()
+                .min_size(vec2(22.0, 22.0)),
+        )
+        .on_hover_text("Open help (Enter or Space)");
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            response.rect.expand(2.0),
+            3.0,
+            egui::Stroke::new(1.5, colors(ui).accent),
+            egui::StrokeKind::Outside,
+        );
     }
-    painter.circle_stroke(center, 6.5, Stroke::new(1.0, fg));
-    painter.circle_filled(pos2(center.x, center.y - 2.6), 1.0, fg);
-    painter.line_segment(
-        [
-            pos2(center.x, center.y - 0.5),
-            pos2(center.x, center.y + 3.4),
-        ],
-        Stroke::new(1.4, fg),
-    );
-    let tip = |ui: &mut Ui| {
-        ui.set_max_width(300.0);
-        ui.label(help);
-    };
-    resp.on_hover_cursor(CursorIcon::Help)
-        .on_hover_ui(tip)
-        .on_disabled_hover_ui(tip);
+    let _ = Popup::menu(&response)
+        .width(300.0)
+        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.set_max_width(300.0);
+            ui.label(help);
+        });
 }
 
 pub fn label_with_tip(ui: &mut Ui, text: &str, help: &str) {
@@ -221,18 +224,30 @@ pub fn metric_tile_row<'a>(
     columns: usize,
     tiles: impl IntoIterator<Item = (&'a str, &'a str, Option<f32>, &'a str)>,
 ) {
-    ui.columns(columns, |cols| {
-        for (col, (name, help, value, unit)) in cols.iter_mut().zip(tiles) {
-            metric_tile(col, name, help, value, unit);
-        }
-        let max_h = cols
-            .iter()
-            .map(|col| col.min_rect().height())
-            .fold(0.0, f32::max);
-        for col in cols {
-            col.expand_to_include_y(col.min_rect().top() + max_h);
-        }
-    });
+    let tiles: Vec<_> = tiles.into_iter().collect();
+    let available = ui.available_width();
+    let columns = if available < 520.0 {
+        columns.min(2)
+    } else if available < 780.0 {
+        columns.min(3)
+    } else {
+        columns
+    }
+    .max(1);
+    for row in tiles.chunks(columns) {
+        ui.columns(columns, |cols| {
+            for (col, &(name, help, value, unit)) in cols.iter_mut().zip(row) {
+                metric_tile(col, name, help, value, unit);
+            }
+            let max_h = cols
+                .iter()
+                .map(|col| col.min_rect().height())
+                .fold(0.0, f32::max);
+            for col in cols {
+                col.expand_to_include_y(col.min_rect().top() + max_h);
+            }
+        });
+    }
 }
 
 fn metric_tile(ui: &mut Ui, name: &str, help: &str, value: Option<f32>, unit: &str) {
@@ -260,16 +275,23 @@ pub fn capability_badge(ui: &mut Ui, supported: bool) {
 }
 
 pub fn compact_table(ui: &mut Ui, id: &'static str, headers: &[&str], rows: impl FnOnce(&mut Ui)) {
-    egui::Grid::new(id)
-        .num_columns(headers.len())
-        .spacing([12.0, 4.0])
-        .striped(true)
+    let min_width = (headers.len() as f32 * 112.0).max(ui.available_width());
+    ScrollArea::horizontal()
+        .id_salt(id)
+        .auto_shrink([false, true])
         .show(ui, |ui| {
-            for header in headers {
-                ui.weak(*header);
-            }
-            ui.end_row();
-            rows(ui);
+            ui.set_min_width(min_width);
+            egui::Grid::new(id)
+                .num_columns(headers.len())
+                .spacing([12.0, 4.0])
+                .striped(true)
+                .show(ui, |ui| {
+                    for header in headers {
+                        ui.weak(*header);
+                    }
+                    ui.end_row();
+                    rows(ui);
+                });
         });
 }
 
@@ -349,7 +371,7 @@ pub fn toast_banner(ui: &mut Ui, message: &str, error: bool) -> bool {
     .inner
 }
 
-pub fn confirm_modal(ui: &Ui, title: &str, message: &str) -> (bool, bool) {
+pub fn confirm_modal(ui: &Ui, title: &str, message: &str, confirm_label: &str) -> (bool, bool) {
     let modal = Modal::new(ui.make_persistent_id("confirmation")).show(ui.ctx(), |ui| {
         ui.set_width(400.0);
         ui.heading(title);
@@ -358,7 +380,7 @@ pub fn confirm_modal(ui: &Ui, title: &str, message: &str) -> (bool, bool) {
             if ui.button("Cancel").clicked() {
                 ui.close();
             }
-            primary(ui, "Confirm")
+            primary(ui, confirm_label)
         })
         .inner
     });

@@ -67,6 +67,7 @@ fn power_profile_picker(
 impl Workspace {
     pub(super) fn settings(&mut self, ui: &mut Ui, s: &CoreStatusSnapshot) {
         let mut config = s.config.clone();
+        section_header(ui, "General");
         panel(ui, "Appearance & startup", |ui| {
             ui.horizontal(|ui| {
                 label_with_tip(
@@ -102,6 +103,8 @@ impl Workspace {
                 self.queue(update(&config));
             }
         });
+        self.backup_restore(ui);
+        section_header(ui, "Tuning");
         panel(ui, "Tuning engine files", |ui| {
             ui.weak("Leave blank to auto-detect in the app folder or libs\\ subfolders. Choose only trusted files.");
             let current = [
@@ -161,10 +164,11 @@ impl Workspace {
             }
             self.paths = (paths != current).then_some(paths);
         });
+        section_header(ui, "Automation");
         self.power_switching(ui, s);
         self.shortcuts(ui, &s.config.hotkeys);
         self.limit_guard(ui, &s.config.watchdog);
-        self.backup_restore(ui);
+        section_header(ui, "System support and factory recovery");
         panel(ui, "System & hardware support", |ui| {
             let sec = &s.security;
             if s.is_mock {
@@ -333,6 +337,7 @@ impl Workspace {
                 ui.weak(note);
             }
         });
+        section_header(ui, "Saved OEM baseline");
         panel(ui, "Factory baseline", |ui| {
             if let Some(snapshot) = &s.config.oem_snapshot {
                 let w = &snapshot.windows_power;

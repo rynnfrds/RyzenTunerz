@@ -2,6 +2,76 @@ use super::*;
 
 pub fn show(ui: &mut Ui, s: &CoreStatusSnapshot) {
     let h = &s.hardware;
+    panel(ui, "Hardware readiness", |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let backend_ready = s.backend.available && s.backend.kind != BackendKind::PowerOnly;
+            status(
+                ui,
+                if s.is_mock {
+                    "Mock Mode"
+                } else if backend_ready {
+                    "Tuning backend ready"
+                } else if s.backend.kind == BackendKind::PowerOnly {
+                    "Windows controls only"
+                } else {
+                    "Tuning backend unavailable"
+                },
+                if s.is_mock {
+                    colors(ui).muted
+                } else if backend_ready {
+                    colors(ui).ok
+                } else {
+                    colors(ui).warning
+                },
+            );
+            status(
+                ui,
+                if h.vendor == "Unknown" {
+                    "CPU inventory unavailable"
+                } else {
+                    "CPU inventory ready"
+                },
+                if h.vendor == "Unknown" {
+                    colors(ui).muted
+                } else {
+                    colors(ui).ok
+                },
+            );
+            status(
+                ui,
+                if s.telemetry.is_some() {
+                    "Live telemetry available"
+                } else {
+                    "Live telemetry unavailable"
+                },
+                if s.telemetry.is_some() {
+                    colors(ui).ok
+                } else {
+                    colors(ui).muted
+                },
+            );
+            let adlx_ready = s.adlx.initialized && s.adlx.gpu.is_some();
+            status(
+                ui,
+                if adlx_ready {
+                    "ADLX commands ready"
+                } else {
+                    "ADLX commands unavailable"
+                },
+                if adlx_ready {
+                    colors(ui).ok
+                } else {
+                    colors(ui).muted
+                },
+            );
+        });
+        if !s.is_mock && !s.security.is_elevated {
+            ui.weak("Administrator privileges may be required for hardware tuning and native ETW capture.");
+        }
+        if let Some(reason) = s.backend.degraded_reason.as_deref() {
+            ui.colored_label(colors(ui).warning, reason);
+        }
+    });
     panel(ui, "Processor and topology", |ui| {
         if h.vendor == "Unknown" {
             ui.weak("CPU inventory unavailable");

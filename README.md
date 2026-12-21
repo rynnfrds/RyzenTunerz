@@ -50,7 +50,7 @@ The mock daemon uses a separate pipe. It can be paired with the UI started from 
 
 ### Live system
 
-Build or unpack the portable distribution, then start the core. A compatible libryzenadj build is optional and required only for SMU tuning; Windows power controls can remain available in PowerOnly mode. Some hardware operations require Administrator elevation. Native ETW capture may also require elevation.
+Build or unpack the portable distribution, then run `Start RyzenTunerz.cmd` from its folder. It opens the UI and starts the background core automatically. Keep the entire folder together when moving the app. A compatible libryzenadj build is optional and required only for SMU tuning; Windows power controls can remain available in PowerOnly mode. Some hardware operations require Administrator elevation. Native ETW capture may also require elevation.
 
 AMD ADLX and PresentMon are optional. ADLX is loaded from the AMD driver installation when available. PresentMon can be configured in Settings or with presentmon_path; native ETW is used when PresentMon is not available.
 

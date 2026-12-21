@@ -1,5 +1,5 @@
 use crate::profiles::PRESETS;
-use ryzentunerz_common::{ProfileKind, WindowsPowerMode};
+use ryzentunerz_common::{ProfileKind, WindowsPowerMode, WindowsPowerPlanInfo};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_F1,
 };
@@ -12,6 +12,7 @@ pub use win32::{TrayController, TrayHandle, spawn_tray_thread};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayCommand {
     SelectProfile(String),
+    SetWindowsPowerPlan(String),
     SetWindowsPowerMode(WindowsPowerMode),
     ToggleAdaptive,
     ToggleOsd,
@@ -26,6 +27,7 @@ pub struct TrayViewModel {
     pub active_profile_name: String,
     pub active_profile_kind: ProfileKind,
     pub custom_profiles: Vec<(String, String)>,
+    pub power_plans: Vec<WindowsPowerPlanInfo>,
     pub power_mode: WindowsPowerMode,
     pub adaptive_enabled: bool,
     pub osd_enabled: bool,
@@ -67,6 +69,22 @@ impl TrayViewModel {
             .iter()
             .map(|(id, name)| profile(id, name))
             .collect();
+        let plans = self
+            .power_plans
+            .iter()
+            .map(|plan| {
+                let label = if plan.name.trim().is_empty() {
+                    plan.guid.clone()
+                } else {
+                    plan.name.clone()
+                };
+                Radio(
+                    label,
+                    SetWindowsPowerPlan(plan.guid.clone()),
+                    plan.is_active,
+                )
+            })
+            .collect();
         let modes = [
             WindowsPowerMode::BestPowerEfficiency,
             WindowsPowerMode::Balanced,
@@ -84,6 +102,7 @@ impl TrayViewModel {
         items.extend([
             Submenu("Custom Profiles", custom),
             Separator,
+            Submenu("Windows Power Plan", plans),
             Submenu("Windows Power Mode", modes),
             Toggle(
                 "Adaptive Performance".into(),
@@ -104,11 +123,17 @@ impl TrayViewModel {
     }
 
     fn tooltip(&self) -> [u16; 128] {
+        let power = match self
+            .power_plans
+            .iter()
+            .find(|plan| plan.is_active && !plan.name.trim().is_empty())
+        {
+            Some(plan) => format!("{} / {}", plan.name, self.power_mode.display_name()),
+            None => self.power_mode.display_name().into(),
+        };
         let text = format!(
             "RyzenTunerz - {}\n{}\n{}",
-            self.active_profile_name,
-            self.power_mode.display_name(),
-            self.backend_summary
+            self.active_profile_name, power, self.backend_summary
         );
         win32_text(&text)
     }
@@ -240,6 +265,18 @@ mod tests {
             active_profile_name: "Mine".into(),
             active_profile_kind: ProfileKind::Custom,
             custom_profiles: vec![("mine".into(), "Mine".into())],
+            power_plans: vec![
+                WindowsPowerPlanInfo {
+                    guid: "plan-a".into(),
+                    name: "Balanced".into(),
+                    is_active: false,
+                },
+                WindowsPowerPlanInfo {
+                    guid: "plan-b".into(),
+                    name: "High Performance".into(),
+                    is_active: true,
+                },
+            ],
             adaptive_enabled: true,
             osd_enabled: true,
             power_mode: WindowsPowerMode::BestPerformance,
@@ -267,6 +304,7 @@ mod tests {
             checked,
             [
                 TrayCommand::SelectProfile("mine".into()),
+                TrayCommand::SetWindowsPowerPlan("plan-b".into()),
                 TrayCommand::SetWindowsPowerMode(view.power_mode),
                 TrayCommand::ToggleAdaptive,
                 TrayCommand::ToggleOsd
@@ -297,6 +335,47 @@ mod tests {
         let tip = view.tooltip();
         assert_eq!(tip[127], 0);
         assert!(String::from_utf16(&tip).is_ok());
+    }
+    #[test]
+    fn windows_power_plan_submenu_falls_back_to_guid_and_updates_tooltip() {
+        let view = TrayViewModel {
+            active_profile_name: "Balanced".into(),
+            power_plans: vec![
+                WindowsPowerPlanInfo {
+                    guid: "guid-active".into(),
+                    name: "GameTurbo".into(),
+                    is_active: true,
+                },
+                WindowsPowerPlanInfo {
+                    guid: "guid-unnamed".into(),
+                    name: "   ".into(),
+                    is_active: false,
+                },
+            ],
+            ..Default::default()
+        };
+        let menu = view.menu();
+        let plans = menu
+            .iter()
+            .find_map(|item| match item {
+                MenuItem::Submenu("Windows Power Plan", items) => Some(items),
+                _ => None,
+            })
+            .expect("Windows Power Plan submenu");
+        assert!(matches!(
+            plans.as_slice(),
+            [
+                MenuItem::Radio(n1, TrayCommand::SetWindowsPowerPlan(g1), true),
+                MenuItem::Radio(n2, TrayCommand::SetWindowsPowerPlan(g2), false),
+            ] if n1 == "GameTurbo" && g1 == "guid-active" && n2 == "guid-unnamed" && g2 == "guid-unnamed"
+        ));
+        let tip_u16 = view.tooltip();
+        let end = tip_u16
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(tip_u16.len());
+        let tip = String::from_utf16(&tip_u16[..end]).unwrap();
+        assert!(tip.contains("GameTurbo / Balanced"), "{tip}");
     }
     #[test]
     fn icons_are_distinct_and_have_transparency() {

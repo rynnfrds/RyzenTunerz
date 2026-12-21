@@ -48,7 +48,7 @@ If release binaries already exist:
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\package-portable.ps1 -SkipBuild
 ~~~
 
-The output defaults to dist/RyzenTunerz-portable. It includes the two executables, README, LICENSE, config.example.toml, documentation, and a libs directory. The repository ignores dist/. The script does not fetch optional runtime components. It preserves files already in the output's libs directory unless -CleanLibs is specified; the measured workspace package contains pre-existing RyzenAdj support files. See [BENCHMARKS.md](BENCHMARKS.md) for that package's inventory.
+The output defaults to dist/RyzenTunerz-portable. It includes the two internal executables, a `Start RyzenTunerz.cmd` launcher, README, LICENSE, config.example.toml, documentation, and a libs directory. Run the launcher to open the UI and start the background core automatically. Keep the whole folder together when moving the app. The repository ignores dist/. The script does not fetch optional runtime components. It preserves files already in the output's libs directory unless -CleanLibs is specified; the measured workspace package contains pre-existing RyzenAdj support files. See [BENCHMARKS.md](BENCHMARKS.md) for that package's inventory.
 
 A compatible libryzenadj.dll can be supplied beside ryzentunerz.exe or in libs/. It is loaded dynamically. A RyzenAdj CLI can also be selected in Settings. Use only trusted binaries; elevated mode restricts configured backend paths to trusted application locations.
 

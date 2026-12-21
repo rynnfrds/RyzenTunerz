@@ -135,25 +135,37 @@ impl Workspace {
         if self.history_window == 0 {
             self.history_window = 60;
         }
-        ui.horizontal_wrapped(|ui| {
-            segmented_control(
-                ui,
-                &mut self.history_window,
-                &[(30, "30s"), (60, "60s"), (180, "180s"), (300, "300s")],
+        panel(ui, "Live observation", |ui| {
+            ui.weak(
+                "History controls and charts are read-only. On-screen display settings are separate below.",
             );
-            let paused = self.paused_history.is_some();
-            if ui.button(if paused { "Resume" } else { "Pause" }).clicked() {
-                self.paused_history = if paused {
-                    None
+            ui.horizontal_wrapped(|ui| {
+                segmented_control(
+                    ui,
+                    &mut self.history_window,
+                    &[(30, "30s"), (60, "60s"), (180, "180s"), (300, "300s")],
+                );
+                let paused = self.paused_history.is_some();
+                if ui
+                    .button(if paused {
+                        "Resume history"
+                    } else {
+                        "Pause history"
+                    })
+                    .clicked()
+                {
+                    self.paused_history = if paused {
+                        None
+                    } else {
+                        Some(self.history.clone())
+                    };
+                }
+                if let Some(t) = s.telemetry.as_ref() {
+                    ui.weak(format!("{:?} / GPU {:?}", t.source, t.gpu_telemetry_source));
                 } else {
-                    Some(self.history.clone())
-                };
-            }
-            if let Some(t) = s.telemetry.as_ref() {
-                ui.weak(format!("{:?} / GPU {:?}", t.source, t.gpu_telemetry_source));
-            } else {
-                ui.weak("Telemetry unavailable");
-            }
+                    status(ui, "Telemetry unavailable", colors(ui).muted);
+                }
+            });
         });
         let history = self.paused_history.as_ref().unwrap_or(&self.history);
         trends(ui, history, self.history_window, METRICS.len());
@@ -208,15 +220,31 @@ impl Workspace {
             |ui| {
                 let c = colors(ui);
                 ui.horizontal_wrapped(|ui| {
-                    if s.osd_status.active {
-                        status(ui, "Active", c.ok);
-                    } else {
-                        status(ui, "Off", c.muted);
-                    }
+                    status(
+                        ui,
+                        if current.enabled {
+                            "Configured on"
+                        } else {
+                            "Configured off"
+                        },
+                        if current.enabled { c.accent } else { c.muted },
+                    );
+                    status(
+                        ui,
+                        if s.osd_status.active {
+                            "Runtime active"
+                        } else {
+                            "Runtime off"
+                        },
+                        if s.osd_status.active { c.ok } else { c.muted },
+                    );
                     if let Some(note) = &s.osd_status.etw_note {
                         weak_with_tip(ui, "Frame rate capture details", note);
                     }
                 });
+                ui.weak(
+                      "These controls configure the on-screen display; they do not change monitoring history.",
+                  );
                 ui.checkbox(&mut config.enabled, "Show overlay on screen");
                 ui.horizontal_wrapped(|ui| {
                     label_with_tip(
@@ -291,13 +319,16 @@ impl Workspace {
                 });
                 let dirty = config != *current;
                 ui.horizontal_wrapped(|ui| {
+                    if dirty {
+                        status(ui, "Overlay draft not applied", c.warning);
+                    }
                     ui.add_enabled_ui(dirty, |ui| {
-                        if primary(ui, "Apply overlay") {
+                        if primary(ui, "Apply overlay settings") {
                             self.queue(IpcRequest::SetOsdConfig {
                                 config: config.clone(),
                             });
                         }
-                        if ui.button("Reset").clicked() {
+                        if ui.button("Discard overlay draft").clicked() {
                             config.clone_from(current);
                         }
                     });

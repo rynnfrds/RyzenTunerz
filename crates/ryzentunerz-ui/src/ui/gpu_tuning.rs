@@ -17,6 +17,9 @@ impl Workspace {
         let gpu = adlx.gpu.as_ref();
         let telemetry = s.telemetry.as_ref();
         panel(ui, "Radeon telemetry", |ui| {
+            ui.weak(
+                  "Telemetry below is read-only. Values use ADLX when available and fall back to other reported sensor data where present.",
+              );
             ui.label(format!(
                 "ADLX / {}",
                 if adlx.initialized {
@@ -85,8 +88,17 @@ impl Workspace {
             }
         });
         panel(ui, "Radeon 3D settings", |ui| {
+            ui.weak(
+                  "These controls send setting requests through AMD ADLX. Current values are read from the active adapter; unsupported means the adapter or driver does not expose that command.",
+              );
             let c = &adlx.capabilities;
             let enabled = adlx.initialized && gpu.is_some();
+            if !enabled {
+                ui.colored_label(
+                      colors(ui).warning,
+                      "3D setting commands are unavailable until ADLX is initialized for a detected adapter.",
+                  );
+            }
             let actual = gpu.map(|g| &g.settings_3d);
             let settings = self
                 .gpu_settings
@@ -223,9 +235,18 @@ impl Workspace {
             let apply = ui
                 .horizontal(|ui| {
                     let apply = ui
-                        .add_enabled(enabled && valid && dirty, egui::Button::new("Apply"))
+                        .add_enabled(
+                            enabled && valid && dirty,
+                            egui::Button::new("Apply Radeon settings"),
+                        )
                         .clicked();
-                    if ui.add_enabled(dirty, egui::Button::new("Reset")).clicked() {
+                    if dirty {
+                        status(ui, "Settings draft", colors(ui).warning);
+                    }
+                    if ui
+                        .add_enabled(dirty, egui::Button::new("Discard draft"))
+                        .clicked()
+                    {
                         *settings = Adlx3DSettings::default();
                     }
                     apply

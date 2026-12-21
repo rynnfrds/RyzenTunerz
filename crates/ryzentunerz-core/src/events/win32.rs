@@ -27,6 +27,14 @@ const GUID_ACDC_POWER_SOURCE: GUID = GUID::from_u128(0x5d3e9a59_e9d5_4b00_a6bd_f
 const GUID_POWER_SAVING_STATUS: GUID = GUID::from_u128(0xe00958c0_c213_4ace_ac77_fecced2eeea5);
 const GUID_BATTERY_PERCENTAGE_REMAINING: GUID =
     GUID::from_u128(0xa7ad8041_b45a_4cae_87a3_eecbb468a9e1);
+const GUID_POWERSCHEME_PERSONALITY: GUID = GUID::from_u128(0x245d8541_3943_4422_b025_13a784f679b7);
+
+#[repr(C)]
+#[derive(Default)]
+struct SettingHeader {
+    guid: GUID,
+    length: u32,
+}
 
 #[repr(C)]
 #[derive(Default)]
@@ -50,8 +58,33 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+fn guid_matches(left: &GUID, right: &GUID) -> bool {
+    (left.data1, left.data2, left.data3, left.data4)
+        == (right.data1, right.data2, right.data3, right.data4)
+}
+
 fn setting_change(lparam: isize) -> Option<SystemEvent> {
     if lparam == 0 {
+        return None;
+    }
+    let mut header = SettingHeader::default();
+    let header_ok = unsafe {
+        ReadProcessMemory(
+            GetCurrentProcess(),
+            lparam as *const c_void,
+            (&raw mut header).cast(),
+            size_of::<SettingHeader>(),
+            null_mut(),
+        )
+    };
+    if header_ok == 0 {
+        return None;
+    }
+    if guid_matches(&header.guid, &GUID_POWERSCHEME_PERSONALITY) {
+        return (header.length as usize == size_of::<GUID>())
+            .then_some(SystemEvent::PowerModeChanged);
+    }
+    if header.length != 4 {
         return None;
     }
     let mut data = DwordSetting::default();
@@ -67,14 +100,7 @@ fn setting_change(lparam: isize) -> Option<SystemEvent> {
     if ok == 0 || data.length != 4 {
         return None;
     }
-    let matches = |g: GUID| {
-        (
-            data.guid.data1,
-            data.guid.data2,
-            data.guid.data3,
-            data.guid.data4,
-        ) == (g.data1, g.data2, g.data3, g.data4)
-    };
+    let matches = |g: GUID| guid_matches(&data.guid, &g);
     if matches(GUID_ACDC_POWER_SOURCE) && data.value <= 2 {
         Some(SystemEvent::AcPowerChanged {
             ac_online: data.value == 0,
@@ -130,6 +156,7 @@ pub fn register_power_notifications(hwnd: *mut c_void) -> PowerNotificationGuard
         GUID_ACDC_POWER_SOURCE,
         GUID_POWER_SAVING_STATUS,
         GUID_BATTERY_PERCENTAGE_REMAINING,
+        GUID_POWERSCHEME_PERSONALITY,
     ] {
         let mut handle = null_mut();
         if unsafe {
@@ -387,6 +414,22 @@ mod tests {
         );
         assert_eq!(decode(GUID_BATTERY_PERCENTAGE_REMAINING, 4, 101), None);
         assert_eq!(decode(GUID_BATTERY_PERCENTAGE_REMAINING, 1, 50), None);
+        #[repr(C)]
+        struct GuidSetting {
+            guid: GUID,
+            length: u32,
+            value: GUID,
+        }
+        let valid_scheme = GuidSetting {
+            guid: GUID_POWERSCHEME_PERSONALITY,
+            length: size_of::<GUID>() as u32,
+            value: GUID::default(),
+        };
+        assert_eq!(
+            decode_power_broadcast(32787, (&raw const valid_scheme) as isize),
+            Some(SystemEvent::PowerModeChanged)
+        );
+        assert_eq!(decode(GUID_POWERSCHEME_PERSONALITY, 4, 0), None);
     }
     #[test]
     fn query_checks_task_settings_not_trigger_or_localized_status() {

@@ -51,25 +51,59 @@ impl Workspace {
         } else {
             s.hardware.family.max_safe_stapm_mw()
         };
-        ui.horizontal_wrapped(|ui| {
-            let can_toggle = available || a.enabled;
-            checkbox_with_tip(
-                ui,
-                &mut a.enabled,
-                "Enable auto tuning",
-                "Adaptive Performance: Optional loop that automatically adjusts Sustained power (STAPM) from CPU temperature, CPU load, AC/battery status, and dGPU load.",
-                can_toggle,
-            );
+        let runtime = &s.adaptive_state;
+        panel(ui, "Adaptive status and control", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let can_toggle = available || a.enabled;
+                checkbox_with_tip(
+                    ui,
+                    &mut a.enabled,
+                    "Enable adaptive power changes",
+                    "Adaptive Performance: Optional loop that adjusts sustained power (STAPM) from CPU temperature, CPU load, AC/battery status, and dGPU load.",
+                    can_toggle,
+                );
+                status(
+                    ui,
+                    if s.config.adaptive.enabled {
+                        "Saved configuration enabled"
+                    } else {
+                        "Saved configuration disabled"
+                    },
+                    if s.config.adaptive.enabled {
+                        colors(ui).accent
+                    } else {
+                        colors(ui).muted
+                    },
+                );
+                status(
+                    ui,
+                    if runtime.active { "Runtime active" } else { "Runtime inactive" },
+                    if runtime.active {
+                        colors(ui).ok
+                    } else {
+                        colors(ui).muted
+                    },
+                );
+            });
             if !available {
-                ui.weak("Power control unavailable");
-            } else if s.adaptive_state.active {
-                status(ui, "Active", colors(ui).ok);
-            } else {
-                ui.weak("Inactive");
+                ui.colored_label(
+                    colors(ui).warning,
+                    "Power control unavailable: Adaptive requires a supported STAPM backend.",
+                );
+            }
+            if !runtime.decision_reason.is_empty() {
+                ui.label(&runtime.decision_reason);
+            } else if !s.config.adaptive.enabled {
+                ui.weak("Adaptive changes are disabled in the saved configuration.");
+            } else if !runtime.active {
+                ui.weak("No active adaptive adjustment is reported in this snapshot.");
             }
         });
         panel(ui, "Workload and strategy", |ui| {
-            let state = &s.adaptive_state;
+            ui.weak(
+                "Runtime readings describe the last reported decision. Changes below remain a draft until saved.",
+            );
+            let state = runtime;
             status(ui, &format!("{:?}", state.workload), colors(ui).accent);
             ui.add(
                 egui::ProgressBar::new(state.confidence.clamp(0.0, 1.0))
@@ -272,6 +306,11 @@ impl Workspace {
         }
         let changed = a != s.config.adaptive;
         self.adaptive = changed.then(|| a.clone());
+        if changed {
+            status(ui, "Draft changes not saved", colors(ui).warning);
+        } else {
+            status(ui, "Saved settings", colors(ui).muted);
+        }
         ui.horizontal(|ui| {
             if ui
                 .add_enabled_ui(
@@ -283,7 +322,7 @@ impl Workspace {
                 self.queue(IpcRequest::SetAdaptiveConfig { config: a });
             }
             if ui
-                .add_enabled(changed, egui::Button::new("Reset"))
+                .add_enabled(changed, egui::Button::new("Discard draft"))
                 .clicked()
             {
                 self.adaptive = None;

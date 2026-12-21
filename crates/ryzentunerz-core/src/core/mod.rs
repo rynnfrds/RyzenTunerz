@@ -704,6 +704,7 @@ impl CoreApp {
             active_profile_name: active_name,
             active_profile_kind: active_kind,
             custom_profiles,
+            power_plans: self.power_state.available_plans.clone(),
             power_mode: self.power_state.active_power_mode,
             adaptive_enabled: self.config.adaptive.enabled,
             osd_enabled: self.config.osd.enabled,
@@ -1789,10 +1790,30 @@ impl CoreApp {
         }
     }
 
+    fn apply_windows_power_plan(&mut self, guid: &str) -> Result<String, PowerError> {
+        let fallback_name = self
+            .power_state
+            .available_plans
+            .iter()
+            .find(|plan| plan.guid.eq_ignore_ascii_case(guid))
+            .map(|plan| plan.name.clone())
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| guid.to_owned());
+        self.power.set_power_plan(guid)?;
+        self.refresh_power_state();
+        self.sync_tray();
+        if self.power_state.active_plan_name.trim().is_empty() {
+            Ok(fallback_name)
+        } else {
+            Ok(self.power_state.active_plan_name.clone())
+        }
+    }
+
     pub fn handle_tray_command(&mut self, cmd: TrayCommand) -> bool {
         if matches!(
             cmd,
             TrayCommand::SelectProfile(_)
+                | TrayCommand::SetWindowsPowerPlan(_)
                 | TrayCommand::SetWindowsPowerMode(_)
                 | TrayCommand::ToggleAdaptive
                 | TrayCommand::RestoreOemSettings
@@ -1813,6 +1834,25 @@ impl CoreApp {
                     Err(err) => self.push_event(EventSeverity::Error, "tray", err),
                 }
             }
+            TrayCommand::SetWindowsPowerPlan(guid) => match self.apply_windows_power_plan(&guid) {
+                Ok(plan_name) => {
+                    self.push_event(
+                        EventSeverity::Info,
+                        "power",
+                        format!("Windows Power Plan set to {plan_name}"),
+                    );
+                    self.notify_tray("Windows Power Plan", &plan_name);
+                }
+                Err(err) => {
+                    self.push_event(
+                        EventSeverity::Warning,
+                        "power",
+                        format!("Windows Power Plan change failed: {err}"),
+                    );
+                    self.notify_tray("Windows Power Plan", &err.to_string());
+                    self.sync_tray();
+                }
+            },
             TrayCommand::SetWindowsPowerMode(mode) => {
                 if let Err(err) = self.power.set_power_mode(mode) {
                     self.push_event(
@@ -2240,20 +2280,18 @@ impl CoreApp {
                     false,
                 ),
             },
-            IpcRequest::SetWindowsPowerPlan { guid } => match self.power.set_power_plan(&guid) {
-                Ok(()) => {
-                    self.refresh_power_state();
-                    self.sync_tray();
-                    (IpcResponse::Status(Box::new(self.status_snapshot())), false)
+            IpcRequest::SetWindowsPowerPlan { guid } => {
+                match self.apply_windows_power_plan(&guid) {
+                    Ok(_) => (IpcResponse::Status(Box::new(self.status_snapshot())), false),
+                    Err(err) => (
+                        IpcResponse::Error {
+                            code: "power_plan_failed".into(),
+                            message: err.to_string(),
+                        },
+                        false,
+                    ),
                 }
-                Err(err) => (
-                    IpcResponse::Error {
-                        code: "power_plan_failed".into(),
-                        message: err.to_string(),
-                    },
-                    false,
-                ),
-            },
+            }
             IpcRequest::SetProcessorPowerSettings {
                 ac,
                 boost_mode,

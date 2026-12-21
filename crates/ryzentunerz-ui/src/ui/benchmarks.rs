@@ -36,6 +36,9 @@ impl Workspace {
             ..Default::default()
         });
         panel(ui, "Frame capture", |ui| {
+            ui.weak(
+                "Choose a running app or executable, then start a capture. This records frame timing and does not change tuning settings.",
+            );
             self.target_picker(ui, &mut draft.target_exe, &mut draft.target_pid);
             interval_picker(
                 ui,
@@ -65,9 +68,30 @@ impl Workspace {
             );
             native_etw_note(ui, s);
             let target = draft.target_pid.is_some() || !draft.target_exe.trim().is_empty();
+            if !target {
+                ui.colored_label(
+                    colors(ui).warning,
+                    "Blocked: choose a target executable or select a running app before starting.",
+                );
+            }
+            if !available {
+                ui.colored_label(
+                    colors(ui).warning,
+                    "Blocked: no frame capture backend is available. Configure PresentMon in Settings or check elevated access for native ETW capture.",
+                );
+            }
+            if active {
+                ui.colored_label(
+                    colors(ui).warning,
+                    "A capture is already running. Cancel it before starting another.",
+                );
+            }
             ui.horizontal(|ui| {
                 if ui
-                    .add_enabled(available && target && !active, egui::Button::new("Start"))
+                    .add_enabled(
+                        available && target && !active,
+                        egui::Button::new("Start capture"),
+                    )
                     .clicked()
                 {
                     self.queue(IpcRequest::StartBenchmark {
@@ -135,15 +159,18 @@ impl Workspace {
             ));
             if let Some(baseline) = baseline {
                 ui.label(format!("Baseline / {}", capture_label(baseline)));
-                if !baseline
+                let target_differs = !baseline
                     .metadata
                     .target_exe
-                    .eq_ignore_ascii_case(&candidate.metadata.target_exe)
-                    || baseline.metadata.ac_online != candidate.metadata.ac_online
-                {
+                    .eq_ignore_ascii_case(&candidate.metadata.target_exe);
+                let power_source_differs =
+                    baseline.metadata.ac_online != candidate.metadata.ac_online;
+                let backend_differs =
+                    baseline.metadata.capture_backend != candidate.metadata.capture_backend;
+                if target_differs || power_source_differs || backend_differs {
                     ui.colored_label(
                         colors(ui).warning,
-                        "The executable or power source differs. Compare these captures with care.",
+                        "The executable, capture backend, or power source differs. Treat this comparison with care.",
                     );
                 }
             }

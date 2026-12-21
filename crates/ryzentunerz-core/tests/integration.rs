@@ -1353,3 +1353,44 @@ fn mock_picker_and_osd_ipc_support_headless_configuration() {
     assert!(app.config().osd.enabled);
     assert!(!app.status_snapshot().osd_status.active);
 }
+
+#[test]
+fn tray_switches_windows_power_plan_and_syncs_view_model() {
+    use ryzentunerz_core::power::{BALANCED_PLAN, HIGH_PERFORMANCE_PLAN};
+    use ryzentunerz_core::tray::TrayCommand;
+
+    let mut app = CoreApp::new(true, None).expect("mock core init");
+    let initial = app.tray_view_model();
+    assert!(
+        initial
+            .power_plans
+            .iter()
+            .any(|plan| plan.guid == BALANCED_PLAN && plan.is_active)
+    );
+    assert!(
+        initial
+            .power_plans
+            .iter()
+            .any(|plan| plan.guid == HIGH_PERFORMANCE_PLAN && !plan.is_active)
+    );
+
+    assert!(!app.handle_tray_command(TrayCommand::SetWindowsPowerPlan(
+        HIGH_PERFORMANCE_PLAN.into(),
+    )));
+    let snapshot = app.status_snapshot();
+    assert_eq!(snapshot.power.active_plan_guid, HIGH_PERFORMANCE_PLAN);
+    assert_eq!(snapshot.power.active_plan_name, "High Performance");
+    let updated = app.tray_view_model();
+    assert!(
+        updated
+            .power_plans
+            .iter()
+            .any(|plan| plan.guid == HIGH_PERFORMANCE_PLAN && plan.is_active)
+    );
+
+    assert!(!app.handle_tray_command(TrayCommand::SetWindowsPowerPlan("unknown-plan-guid".into())));
+    assert_eq!(
+        app.status_snapshot().power.active_plan_guid,
+        HIGH_PERFORMANCE_PLAN
+    );
+}

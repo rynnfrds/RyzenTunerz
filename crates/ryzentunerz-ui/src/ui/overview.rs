@@ -71,33 +71,42 @@ impl Workspace {
                 metric_tile_row(ui, 4, row.iter().copied());
             }
         });
-        ui.horizontal_wrapped(|ui| {
-            ui.strong("Quick profile actions");
-            self.quick_profile(ui, s);
-            if ui
-                .add_enabled(!s.active_profile_id.is_empty(), egui::Button::new("Apply"))
-                .clicked()
-            {
-                self.queue(IpcRequest::ApplyProfile {
-                    profile_id: s.active_profile_id.clone(),
-                });
-            }
-            if ui
-                .add_enabled(
-                    s.config.oem_snapshot.is_some(),
-                    egui::Button::new("Restore OEM Settings"),
-                )
-                .clicked()
-            {
-                self.confirmation = Some((
-                    "Restore OEM settings",
-                    "Replace the current limits with the saved OEM baseline?",
-                    IpcRequest::RestoreOemSettings,
-                ));
-            }
-            if ui.link("Hardware Info").clicked() {
-                self.page = Page::Hardware;
-            }
+        panel(ui, "Profile and recovery", |ui| {
+            ui.weak(
+                  "Choose a profile in Power Tuning. Selection stays a draft until you review and apply it.",
+              );
+            ui.horizontal_wrapped(|ui| {
+                  if ui.button("Choose profile").clicked() {
+                      self.page = Page::Tuning;
+                  }
+                  if let Some(snapshot) = &s.config.oem_snapshot {
+                      status(
+                          ui,
+                          if snapshot.verified {
+                              "OEM baseline verified"
+                          } else {
+                              "OEM baseline not verified"
+                          },
+                          if snapshot.verified {
+                              colors(ui).ok
+                          } else {
+                              colors(ui).warning
+                          },
+                      );
+                      if ui.button("Restore OEM settings").clicked() {
+                          self.confirmation = Some((
+                              "Restore OEM settings",
+                              "Restore the saved OEM baseline. Its verification state is shown above.",
+                              IpcRequest::RestoreOemSettings,
+                          ));
+                      }
+                  } else {
+                      ui.weak("No OEM baseline saved. Reapply a saved profile from Power Tuning.");
+                  }
+                  if ui.link("Hardware Info").clicked() {
+                      self.page = Page::Hardware;
+                  }
+              });
         });
         identity(ui, s);
         panel(ui, "Adaptive performance", |ui| {
@@ -154,18 +163,35 @@ fn identity(ui: &mut Ui, s: &CoreStatusSnapshot) {
             egui::Grid::new("overview power")
                 .spacing([16.0, 8.0])
                 .show(ui, |ui| {
+                      field_with_tip(
+                          ui,
+                          "Base profile",
+                          "Base profile selected for the system before any active Game Profiles rule override.",
+                          profile_name(s, &s.active_profile_id),
+                      );
                     field_with_tip(
                         ui,
-                        "Selected profile",
-                        "Active Profile: Base profile you chose before any automatic app rule override.",
-                        profile_name(s, &s.active_profile_id),
-                    );
-                    field_with_tip(
-                        ui,
-                        "Running profile",
-                        "Effective Profile: Profile currently enforced on the system (may come from an active App Profile rule).",
+                          "Effective profile",
+                          "Profile currently enforced. This can differ from the base profile while a Game Profiles rule is active.",
                         profile_name(s, &s.effective_profile_id),
                     );
+                      let app_override = s.active_app_override.as_ref().map_or_else(
+                          || "None".to_owned(),
+                          |app| {
+                              format!(
+                                  "{} / {} / {}",
+                                  app.exe_name,
+                                  app.rule_name,
+                                  profile_name(s, &app.profile_id)
+                              )
+                          },
+                      );
+                      field_with_tip(
+                          ui,
+                          "Active app override",
+                          "Shows the running executable, matching rule, and profile currently selected by that rule.",
+                          app_override,
+                      );
                     let power = match (p.ac_online, p.battery_percent) {
                         (_, _) if s.is_mock => "Mock Mode".into(),
                         (true, Some(v)) => format!("AC  /  {v}%"),
@@ -227,17 +253,20 @@ fn identity(ui: &mut Ui, s: &CoreStatusSnapshot) {
 }
 
 pub fn readback(ui: &mut Ui, s: &CoreStatusSnapshot) {
-    panel(ui, "Requested vs actual applied", |ui| {
+    panel(ui, "Latest apply report", |ui| {
         let Some(r) = &s.requested_vs_actual else {
             ui.weak("No tuning result reported yet.");
             return;
         };
         let c = colors(ui);
         ui.weak(format!(
-            "{}   /   {} UTC",
+            "Report for {}   /   {} UTC",
             profile_name(s, &r.profile_id),
             time(r.applied_at_unix_ms)
         ));
+        ui.weak(
+            "Verified values show what the device or Windows reported after applying, including values it limited. This report may refer to an earlier action.",
+        );
         if r.entries.is_empty() {
             ui.weak("No parameter readback available.");
         } else {
@@ -245,7 +274,7 @@ pub fn readback(ui: &mut Ui, s: &CoreStatusSnapshot) {
                 .striped(true)
                 .spacing([20.0, 8.0])
                 .show(ui, |ui| {
-                    for h in ["Parameter", "Requested", "Actual", "Status"] {
+                    for h in ["Parameter", "Requested", "Verified readback", "Status"] {
                         ui.weak(h);
                     }
                     ui.end_row();
@@ -254,7 +283,14 @@ pub fn readback(ui: &mut Ui, s: &CoreStatusSnapshot) {
                         let (friendly, tip) = crate::values::param_display(&e.name);
                         label_with_tip(ui, friendly, tip);
                         ui.monospace(numeric(e.requested, &e.unit));
-                        ui.monospace(numeric(e.actual, &e.unit));
+                        let readback = if matches!(e.status, Applied | ClampedByFirmware) {
+                            numeric(e.actual, &e.unit)
+                        } else if e.actual.is_some() {
+                            "Not verified".to_owned()
+                        } else {
+                            "Unavailable".to_owned()
+                        };
+                        ui.monospace(readback);
                         ui.vertical(|ui| {
                             let tone = match e.status {
                                 Applied => c.ok,

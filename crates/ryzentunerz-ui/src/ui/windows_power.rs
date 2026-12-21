@@ -11,7 +11,10 @@ impl Workspace {
     pub(super) fn windows_power(&mut self, ui: &mut Ui, s: &CoreStatusSnapshot) {
         let p = &s.power;
         let c = &s.capabilities;
-        panel(ui, "Windows power management", |ui| {
+        panel(ui, "Windows power plan and mode", |ui| {
+            ui.weak(
+                "Choose a Windows plan, then its Power Mode overlay when supported. These choices apply immediately; advanced AC/DC processor requests are separate below.",
+            );
             egui::Grid::new("power")
                 .spacing([24.0, 8.0])
                 .show(ui, |ui| {
@@ -76,6 +79,18 @@ impl Workspace {
                     "Power Mode is unavailable on High Performance or Power Saver plans. Switch to Balanced or a Balanced-based plan (such as Laptop).",
                 );
             }
+            if !c.windows_power_plan {
+                ui.colored_label(
+                    colors(ui).muted,
+                    "Windows plan switching is unsupported by the current backend.",
+                );
+            }
+            if !c.windows_power_mode {
+                ui.colored_label(
+                    colors(ui).muted,
+                    "Windows Power Mode overlay is unsupported by the current backend.",
+                );
+            }
         });
         self.advanced_power(ui, s);
         overview::readback(ui, s);
@@ -84,7 +99,10 @@ impl Workspace {
 
 impl Workspace {
     fn advanced_power(&mut self, ui: &mut Ui, s: &CoreStatusSnapshot) {
-        panel(ui, "Processor power settings", |ui| {
+        panel(ui, "Advanced AC/DC processor settings", |ui| {
+            ui.weak(
+                "These requests tune Windows processor behavior independently for plugged-in (AC) and battery (DC) power.",
+            );
             segmented_control(ui, &mut self.dc, &[(false, "AC"), (true, "DC")]);
             let caps = &s.power.windows_capabilities;
             let cppc = caps

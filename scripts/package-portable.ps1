@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Builds release binaries and packages a portable RyzenTunerz distribution.
+    Builds release binaries and packages a one-folder portable RyzenTunerz distribution.
 #>
 [CmdletBinding()]
 param(
@@ -21,7 +21,7 @@ try {
         Write-Host "Building release workspace..."
         $prevPref = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
-        & cargo build --release --workspace
+        & cargo build --release --workspace --locked
         $exitCode = $LASTEXITCODE
         $ErrorActionPreference = $prevPref
         if ($exitCode -ne 0) {
@@ -46,6 +46,19 @@ try {
     Copy-Item -Path $CoreExe -Destination (Join-Path $OutputDir "ryzentunerz.exe") -Force
     Copy-Item -Path $UiExe -Destination (Join-Path $OutputDir "ryzentunerz-ui.exe") -Force
 
+    $LauncherPath = Join-Path $OutputDir "Start RyzenTunerz.cmd"
+    @(
+        "@echo off",
+        'start "" /D "%~dp0" "%~dp0ryzentunerz-ui.exe" --start-core'
+    ) | Set-Content -LiteralPath $LauncherPath -Encoding Ascii
+
+    # The previous package shortcut started only the background core and could
+    # not follow the portable folder when it was moved.
+    $LegacyShortcut = Join-Path $OutputDir "RyzenTunerz.lnk"
+    if (Test-Path -LiteralPath $LegacyShortcut) {
+        Remove-Item -LiteralPath $LegacyShortcut -Force
+    }
+
     foreach ($doc in @("README.md", "LICENSE", "config.example.toml")) {
         $src = Join-Path $RepoRoot $doc
         if (Test-Path $src) {
@@ -65,6 +78,7 @@ try {
     Write-Host ""
     Write-Host "Portable package created at: $OutputDir"
     Get-ChildItem -Path $OutputDir -File | Select-Object Name, @{Name="SizeKB";Expression={[math]::Round($_.Length / 1KB, 1)}} | Format-Table -AutoSize
+    Write-Host "Launch the app with 'Start RyzenTunerz.cmd'. Keep this folder together when moving it."
     Write-Host "Note: Place compatible libryzenadj.dll (LGPL-3.0) inside '$LibsDir' (or a subfolder under 'libs\') or next to ryzentunerz.exe for SMU tuning."
 }
 finally {
